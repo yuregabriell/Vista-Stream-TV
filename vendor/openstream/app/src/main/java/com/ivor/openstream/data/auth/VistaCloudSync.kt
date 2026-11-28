@@ -8,6 +8,8 @@ import com.ivor.openstream.data.settings.AppSettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -27,11 +29,19 @@ class VistaCloudSync(
         "vista_cloud_sync_checkpoints_v1", Context.MODE_PRIVATE
     )
 
+    private val owners = context.applicationContext.getSharedPreferences(
+        "vista_account_profile_owners_v1", Context.MODE_PRIVATE
+    )
+    companion object { private val syncLock = Mutex() }
+
     data class Result(val favorites: Int, val progress: Int)
 
-    suspend fun sync(): Result = withContext(Dispatchers.IO) {
-        val profileId = settings.activeProfileId.value
+    suspend fun sync(): Result = syncLock.withLock { withContext(Dispatchers.IO) {
         val userId = auth.userId()
+        val profileId = owners.getLong("primary:$userId", -1L)
+        require(profileId > 0 && owners.getString("owner:$profileId", null) == userId) {
+            "Seleciona um perfil desta conta antes de sincronizar."
+        }
         val prefix = userId + ":" + profileId + ":"
 
         val localFavorites = db.watchLaterDao().getAllWatchLaterItems(profileId).first()
@@ -136,6 +146,7 @@ class VistaCloudSync(
         }
         if (!success) throw IllegalStateException("A nuvem mudou durante a sincronização. Tenta novamente.")
 
+        require(auth.localUserId() == userId) { "A conta mudou durante a sincronização." }
         val favDao = db.watchLaterDao()
         for (local in localFavorites) {
             if (favKey(local.id, local.mediaType) !in finalFavorites)
@@ -191,7 +202,7 @@ class VistaCloudSync(
             .putString(prefix + "progress", snapshotProgress.toString())
             .apply()
         Result(finalFavorites.size, finalProgress.size)
-    }
+    } }
 
     private fun favKey(id: Int, type: String) = type + ":" + id
     private fun favoriteJson(value: WatchLaterEntity) = JSONObject()

@@ -270,12 +270,12 @@ fun SettingsScreen(
                 }
 
                 item(key = "vista-id") {
-                    SettingsGroup(title = "Vista ID · conta") {
+                    SettingsGroup(title = "Conta VistaStream") {
                         NavigationRow(
                             index = 0, count = 1,
                             icon = Icons.Default.People,
-                            title = "Iniciar sessão · Vista ID",
-                            supporting = "Gerir conta Vista obrigatória, autenticação e sincronização de perfis.",
+                            title = "Gerir conta VistaStream",
+                            supporting = "E-mail, QR Code, favoritos e progresso sincronizados.",
                             onClick = {
                                 context.startActivity(Intent(context, VistaIdAccountActivity::class.java))
                             }

@@ -41,8 +41,7 @@ import androidx.compose.ui.unit.dp
  */
 @Composable
 fun VistaSignInGate(
-    onLogin: () -> Unit,
-    onGetVistaId: () -> Unit
+    onLogin: () -> Unit
 ) {
     val accent = Color(0xFF8762F5)
     Box(
@@ -76,7 +75,7 @@ fun VistaSignInGate(
             )
             Spacer(Modifier.height(28.dp))
             Text(
-                "A tua conta Vista",
+                "A tua conta VistaStream",
                 color = Color.White,
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
@@ -85,7 +84,7 @@ fun VistaSignInGate(
             Spacer(Modifier.height(10.dp))
             Text(
                 "O login é obrigatório para entrar no VistaStream. " +
-                    "Usa a tua conta Vista ID e, depois, escolhe quem está assistindo.",
+                    "Entra com o teu e-mail ou QR Code e continua de onde paraste.",
                 color = Color(0xFFD3D3E6),
                 style = MaterialTheme.typography.bodyLarge,
                 textAlign = TextAlign.Center
@@ -100,32 +99,12 @@ fun VistaSignInGate(
                 Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.AccountCircle, contentDescription = null)
                     Spacer(Modifier.width(12.dp))
-                    Text("Entrar com Vista ID", fontWeight = FontWeight.Bold)
+                    Text("Entrar ou criar conta", fontWeight = FontWeight.Bold)
                 }
             }
-            Spacer(Modifier.height(22.dp))
-            Text(
-                "Ainda não tens conta? Instala o Vista ID:",
-                color = Color(0xFFC8C8DD),
-                textAlign = TextAlign.Center
-            )
-            Spacer(Modifier.height(12.dp))
-            OutlinedButton(
-                onClick = onGetVistaId,
-                shape = RoundedCornerShape(22.dp),
-                modifier = Modifier.fillMaxWidth().height(56.dp)
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null)
-                Spacer(Modifier.width(12.dp))
-                Text("Baixar Vista ID", fontWeight = FontWeight.Bold)
-            }
             Spacer(Modifier.height(18.dp))
-            Text(
-                "O botão abre a release atual do Vista ID no GitHub.",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFFACAFC9),
-                textAlign = TextAlign.Center
-            )
+            Text("Sem palavra-passe. Os teus favoritos e progresso ficam na tua conta.",
+                color = Color(0xFFC8C8DD), textAlign = TextAlign.Center)
         }
     }
 }
