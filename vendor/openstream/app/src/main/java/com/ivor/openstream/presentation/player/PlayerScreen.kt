@@ -256,11 +256,14 @@ fun PlayerScreen(
     }
     LaunchedEffect(activeServer?.url, isLocalOrDownloaded) {
         val selected = activeServer
+        if (selected != null) com.ivor.openstream.data.diagnostics.PlaybackTrace.add("source_selected inspection=$sourceNeedsInspection")
         if (!sourceNeedsInspection || selected == null) {
             inspectingSource = false
             return@LaunchedEffect
         }
+        com.ivor.openstream.data.diagnostics.PlaybackTrace.add("preflight_start")
         val report = VistaStreamMime.inspect(selected)
+        com.ivor.openstream.data.diagnostics.PlaybackTrace.add("preflight_done rejected=${report.unsupportedReason != null} mimeHint=${report.mime != null}")
         if (report.unsupportedReason != null) {
             inspectingSource = false
             viewModel.onSourcePreflightFailed(report.unsupportedReason)
@@ -276,7 +279,10 @@ fun PlayerScreen(
     var upNextDismissed by remember(tmdbId, season, episode) { mutableStateOf(false) }
 
     LaunchedEffect(videoUrl) {
-        videoUrl?.let { viewModel.onMediaLoaded(it, downloadId) }
+        videoUrl?.let {
+            com.ivor.openstream.data.diagnostics.PlaybackTrace.add("surface_load local=$isLocalOrDownloaded")
+            viewModel.onMediaLoaded(it, downloadId)
+        }
     }
 
     LaunchedEffect(startPositionMs) {

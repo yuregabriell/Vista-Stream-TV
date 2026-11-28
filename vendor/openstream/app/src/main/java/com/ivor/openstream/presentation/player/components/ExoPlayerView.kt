@@ -16,6 +16,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import android.provider.Settings
 import android.util.Log
+import com.ivor.openstream.data.diagnostics.PlaybackTrace
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -963,7 +964,8 @@ fun ExoPlayerView(
         }
 
         // CASE 1: Video URL changed (Episode switch) -> Full Reset
-        if (currentUri != newUri) {
+        if (currentUri != newUri || exoPlayer.playbackState == Player.STATE_IDLE) {
+            PlaybackTrace.add("prepare startMs=${initialPositionMs.coerceAtLeast(0L)} subtitleCount=${remoteSubtitles.size} mimeHint=${mimeType != null}")
             // A previous torrent's audio override must not silence another file.
             // Preserve the preferred language while returning track selection to Auto.
             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -999,6 +1001,7 @@ fun ExoPlayerView(
             exoPlayer.setMediaItem(mediaItemBuilder.build(), false)
             exoPlayer.prepare() // Need to re-prepare to discover new text tracks
             if (wasPlaying) exoPlayer.play()
+            PlaybackTrace.add("subtitle_reprepare count=${configs.size} wasPlaying=$wasPlaying")
             Log.i("PlayerSubtitles", "Sideloaded ${configs.size} subtitles successfully")
         }
     }
@@ -1081,6 +1084,18 @@ fun ExoPlayerView(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Snapshot only the visible media, at most every five seconds while it is stalled.
+    LaunchedEffect(exoPlayer, videoUrl) {
+        var samples = 0
+        while (samples < 24) {
+            delay(5_000L)
+            if (exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() != videoUrl) continue
+            if (exoPlayer.isPlaying || exoPlayer.playbackState == Player.STATE_ENDED) break
+            PlaybackTrace.add("waiting state=${exoPlayer.playbackState} playWhenReady=${exoPlayer.playWhenReady} suppression=${exoPlayer.playbackSuppressionReason} pos=${exoPlayer.currentPosition} buffered=${exoPlayer.bufferedPosition} duration=${exoPlayer.duration} tracks=${exoPlayer.currentTracks.groups.size}")
+            samples++
+        }
     }
 
     val latestPlaybackError by rememberUpdatedState(onPlaybackError)

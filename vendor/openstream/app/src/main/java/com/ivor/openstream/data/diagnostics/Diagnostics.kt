@@ -48,6 +48,9 @@ class Diagnostics @Inject constructor(
             }
             writer.appendLine()
 
+            writer.appendLine("== Playback trace (monotonic milliseconds) ==")
+            writer.appendLine(PlaybackTrace.snapshot())
+            writer.appendLine()
             writer.appendLine("== Recent log ==")
             writer.appendLine(recentLog())
         }

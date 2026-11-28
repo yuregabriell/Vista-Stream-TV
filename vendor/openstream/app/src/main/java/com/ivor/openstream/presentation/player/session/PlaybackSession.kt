@@ -41,6 +41,7 @@ import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.CastState
 import com.ivor.openstream.BuildConfig
+import com.ivor.openstream.data.diagnostics.PlaybackTrace
 import com.ivor.openstream.MainActivity
 import com.ivor.openstream.data.cast.CastMediaItemConverter
 import com.ivor.openstream.data.cast.CastMediaProxy
@@ -1208,6 +1209,32 @@ class PlaybackSession @Inject constructor(
                 // Debug builds log load errors, format switches and dropped frames under "EventLogger".
                 if (BuildConfig.DEBUG) addAnalyticsListener(EventLogger())
                 addAnalyticsListener(object : AnalyticsListener {
+                    override fun onLoadStarted(
+                        eventTime: AnalyticsListener.EventTime,
+                        loadEventInfo: LoadEventInfo,
+                        mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData
+                    ) {
+                        val uri = loadEventInfo.dataSpec.uri
+                        val route = when {
+                            uri.scheme == "content" || uri.scheme == "file" -> "local"
+                            uri.host in setOf("127.0.0.1", "localhost", "::1") -> "loopback"
+                            uri.scheme in setOf("http", "https") -> "http"
+                            else -> "other"
+                        }
+                        PlaybackTrace.add("load_start route=$route dataType=${mediaLoadData.dataType} trackType=${mediaLoadData.trackType}")
+                    }
+
+                    override fun onLoadError(
+                        eventTime: AnalyticsListener.EventTime,
+                        loadEventInfo: LoadEventInfo,
+                        mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
+                        error: IOException,
+                        wasCanceled: Boolean
+                    ) {
+                        val status = (error as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+                        PlaybackTrace.add("load_error type=${error.javaClass.simpleName} cause=${error.cause?.javaClass?.simpleName ?: "-"} http=$status bytes=${loadEventInfo.bytesLoaded} cancelled=$wasCanceled")
+                    }
+
                     override fun onAudioSessionIdChanged(
                         eventTime: AnalyticsListener.EventTime,
                         audioSessionId: Int
@@ -1221,18 +1248,29 @@ class PlaybackSession @Inject constructor(
                         mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData
                     ) {
                         streamDataGuard.addBytesLoaded(loadEventInfo.bytesLoaded)
+                        PlaybackTrace.add("load_done dataType=${mediaLoadData.dataType} trackType=${mediaLoadData.trackType} bytes=${loadEventInfo.bytesLoaded} elapsed=${loadEventInfo.loadDurationMs}")
                     }
                 })
                 addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         if (castConnected) return
+                        PlaybackTrace.add("playing=$isPlaying")
                         _isPlaying.value = isPlaying
                         if (!isPlaying) recordProgress(force = true)
                         if (isPlaying) startPlaybackService()
                     }
 
+                    override fun onRenderedFirstFrame() {
+                        if (!castConnected) PlaybackTrace.add("first_frame")
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        if (!castConnected) PlaybackTrace.add("player_error code=${error.errorCodeName} cause=${error.cause?.javaClass?.simpleName ?: "-"}")
+                    }
+
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (castConnected) return
+                        PlaybackTrace.add("state=$playbackState")
                         if (playbackState == Player.STATE_READY) {
                             volumeBooster.attachSession(audioSessionId)
                         }
