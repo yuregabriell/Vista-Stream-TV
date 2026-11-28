@@ -156,8 +156,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import com.ivor.openstream.data.streaming.BROWSER_USER_AGENT
 import com.ivor.openstream.domain.model.SkipType
 import com.ivor.openstream.domain.model.forDuration
-import com.ivor.openstream.domain.model.activeAt
-import com.ivor.openstream.domain.model.isTerminalCredits
 import com.ivor.openstream.data.subtitles.SavedSubtitleRepository
 import com.ivor.openstream.data.subtitles.SubtitleCue
 import com.ivor.openstream.data.repository.SubSourceRepository
@@ -190,10 +188,8 @@ fun ExoPlayerView(
     onPositionChanged: (Long) -> Unit = {},
     onProgressChanged: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     onPlaybackEnded: () -> Unit = {},
-    /** Timeline state, including leaving a credit window after seek or playback. */
-    onTimedCreditsChanged: (Boolean) -> Unit = {},
-    onTimelineDuration: (Long) -> Unit = {},
-    autoNextAtCredits: Boolean = false,
+    /** Called once when timed credit markers become active (TV Up Next). */
+    onCreditsDetected: (() -> Unit)? = null,
     onIsPlayingChanged: (Boolean) -> Unit = {},
     isInPictureInPicture: Boolean = false,
     togglePlaybackSignal: Int = 0,
@@ -218,9 +214,6 @@ fun ExoPlayerView(
     onSubtitleLanguageChosen: (String) -> Unit = {},
     /** Intro/recap/credits times from AniSkip; empty falls back to a manual skip early on. */
     skipSegments: List<SkipSegment> = emptyList(),
-    smartSkip: SmartSkipEditorModel? = null,
-    visualRecognition: Boolean = false,
-    onVisualSample: (com.ivor.openstream.data.recognition.TimedHash) -> Unit = {},
     showSkipButton: Boolean = true,
     /** Leave the player screen with playback continuing in the mini player (swipe down inline). */
     onMinimize: () -> Unit = onBackClick,
@@ -269,8 +262,6 @@ fun ExoPlayerView(
     onPlayFromStart: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    var recognitionView by remember { mutableStateOf<PlayerView?>(null) }
-    val latestVisualSample by rememberUpdatedState(onVisualSample)
     // Read in composition for the track parser below, which runs in listener and
     // effect callbacks where stringResource cannot be called directly.
     val autoQualityLabel = stringResource(R.string.sheet_auto)
@@ -303,24 +294,6 @@ fun ExoPlayerView(
     // Bumped by every remote key press on the TV chrome, to restart its hide countdown.
     var controlsInteraction by remember { mutableIntStateOf(0) }
     var showSettingsDialog by remember { mutableStateOf(false) }
-    // Only sample the already-rendered surface on phones. No second decoder, no audio sink changes.
-    LaunchedEffect(videoUrl, recognitionView, visualRecognition, isPlaying, isBuffering, showSettingsDialog, isInPictureInPicture) {
-        if (!visualRecognition || dpadControls || liveTvMode ||
-            com.ivor.openstream.presentation.tv.TvDetect.isTv(context) ||
-            !isPlaying || isBuffering || showSettingsDialog || isInPictureInPicture) return@LaunchedEffect
-        val surface = recognitionView?.videoSurfaceView as? android.view.SurfaceView ?: return@LaunchedEffect
-        while (true) {
-            val pos = exoPlayer.currentPosition
-            if (pos > com.ivor.openstream.data.recognition.SCAN_LIMIT_MS) break
-            if (exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY &&
-                exoPlayer.playbackParameters.speed in 0.95f..1.05f && surface.holder.surface.isValid) {
-                val hash = captureRecognitionHash(surface)
-                if (hash != null && kotlin.math.abs(exoPlayer.currentPosition - pos) < 600L)
-                    latestVisualSample(com.ivor.openstream.data.recognition.TimedHash(pos, hash))
-            }
-            delay(com.ivor.openstream.data.recognition.SAMPLE_MS)
-        }
-    }
     var settingsInitialPage by remember { mutableStateOf(PlayerSettingsPage.MAIN) }
 
     // Settings State
@@ -964,14 +937,13 @@ fun ExoPlayerView(
                 .setMimeType(mimeType)
                 .setMediaMetadata(mediaMetadata)
 
-    // Late subtitles must not restart a source still connecting. The existing
-    // subtitle selector can load sideloaded tracks without interrupting playback.
-    LaunchedEffect(videoUrl, mimeType, requestHeaders) {
+    LaunchedEffect(videoUrl, remoteSubtitles) {
         val currentMediaItem = exoPlayer.currentMediaItem
         val currentUri = currentMediaItem?.localConfiguration?.uri
         val newUri = android.net.Uri.parse(videoUrl)
         
         // Gzipped community subtitles can't be read by the player itself; they load on demand instead.
+        val embeddable = remoteSubtitles.filterNot { it.isSideloadOnly() }
 
         fun buildSubtitleConfigs(subs: List<SubtitleDto>): List<MediaItem.SubtitleConfiguration> {
             return subs.filterNot { it.isSideloadOnly() }.map { sub ->
@@ -991,7 +963,7 @@ fun ExoPlayerView(
         }
 
         // CASE 1: Video URL changed (Episode switch) -> Full Reset
-        if (currentUri != newUri || exoPlayer.playbackState == Player.STATE_IDLE) {
+        if (currentUri != newUri) {
             // A previous torrent's audio override must not silence another file.
             // Preserve the preferred language while returning track selection to Auto.
             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -1012,7 +984,23 @@ fun ExoPlayerView(
             exoPlayer.play()
             isBuffering = true
         } 
-
+        // CASE 2: Subtitles arrived later (API finish) -> Hot Update
+        else if (embeddable.isNotEmpty() &&
+                 currentMediaItem?.localConfiguration?.subtitleConfigurations?.size != embeddable.size) {
+            
+            val currentPosition = exoPlayer.currentPosition
+            val wasPlaying = exoPlayer.isPlaying
+            
+            val mediaItemBuilder = buildMediaItem()
+            val configs = buildSubtitleConfigs(remoteSubtitles)
+            mediaItemBuilder.setSubtitleConfigurations(configs)
+            
+            // Replace media item without resetting position if possible
+            exoPlayer.setMediaItem(mediaItemBuilder.build(), false)
+            exoPlayer.prepare() // Need to re-prepare to discover new text tracks
+            if (wasPlaying) exoPlayer.play()
+            Log.i("PlayerSubtitles", "Sideloaded ${configs.size} subtitles successfully")
+        }
     }
 
     LaunchedEffect(exoPlayer, initialPlaybackSpeed) {
@@ -1024,7 +1012,6 @@ fun ExoPlayerView(
 
     val latestPositionChanged by rememberUpdatedState(onPositionChanged)
     val latestProgressChanged by rememberUpdatedState(onProgressChanged)
-    val latestTimelineDuration by rememberUpdatedState(onTimelineDuration)
     val latestPlaybackEnded by rememberUpdatedState(onPlaybackEnded)
     val latestIsPlayingChanged by rememberUpdatedState(onIsPlayingChanged)
 
@@ -1037,17 +1024,11 @@ fun ExoPlayerView(
 
     // Polling for position updates. The parent keeps a lightweight checkpoint so
     // changing route after an error can resume instead of restarting the episode.
-    LaunchedEffect(exoPlayer, videoUrl) {
+    LaunchedEffect(exoPlayer) {
         var lastReportedPosition = initialPositionMs
-        var lastDurationReported = 0L
         while (true) {
             currentTime = exoPlayer.currentPosition
             totalTime = exoPlayer.duration.coerceAtLeast(0L)
-            if (totalTime > 0L && exoPlayer.playbackState == Player.STATE_READY && totalTime != lastDurationReported &&
-                exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() == videoUrl) {
-                lastDurationReported = totalTime
-                latestTimelineDuration(totalTime)
-            }
             bufferPercentage = exoPlayer.bufferedPercentage
             if (kotlin.math.abs(currentTime - lastReportedPosition) >= 1_000L) {
                 latestPositionChanged(currentTime)
@@ -1104,27 +1085,8 @@ fun ExoPlayerView(
 
     val latestPlaybackError by rememberUpdatedState(onPlaybackError)
     val latestPlaybackReady by rememberUpdatedState(onPlaybackReady)
-    // Applies only to on-demand playback, not live TV or paused media. Do not
-    // mistake a slow but progressing connection for an immediate failure.
-    LaunchedEffect(exoPlayer, videoUrl, liveTvMode) {
-        if (liveTvMode) return@LaunchedEffect
-        val watchdog = com.ivor.openstream.presentation.player.PlaybackStartupWatchdog()
-        while (true) {
-            delay(1_000L)
-            val sameMedia = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() == videoUrl
-            val waiting = sameMedia && exoPlayer.playWhenReady &&
-                exoPlayer.playbackState == Player.STATE_BUFFERING
-            if (watchdog.sample(android.os.SystemClock.elapsedRealtime(), waiting,
-                    exoPlayer.bufferedPosition.coerceAtLeast(0L))) {
-                Log.w("PlayerStartup", "Playback buffer stopped advancing")
-                isBuffering = false
-                latestPlaybackError(null)
-                break
-            }
-        }
-    }
 
-    DisposableEffect(exoPlayer, videoUrl) {
+    DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
@@ -1153,8 +1115,7 @@ fun ExoPlayerView(
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                if (exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() != videoUrl) return
-                Log.e("PlayerError", "Playback error: ${error.errorCodeName}")
+                Log.e("PlayerError", "ExoPlayer Error: ${error.message}", error)
                 isBuffering = false
                 latestPlaybackError(error)
             }
@@ -1502,7 +1463,6 @@ fun ExoPlayerView(
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
-                    recognitionView = this
                     player = exoPlayer
                     smoothMotion?.let { bindSmoothMotion(it) }
                     layoutParams = FrameLayout.LayoutParams(
@@ -1523,7 +1483,6 @@ fun ExoPlayerView(
             },
             // Hand the video surface back so the mini player can take it over.
             onRelease = { view ->
-                if (recognitionView === view) recognitionView = null
                 view.unbindSmoothMotion()
                 view.player = null
             },
@@ -2041,30 +2000,29 @@ fun ExoPlayerView(
             )
         }
 
-        // Use the media clock, not wall time or a guessed opening duration.
-        val fittingSegments = remember(skipSegments, totalTime) { skipSegments.forDuration(totalTime) }
-        val activeSegment = fittingSegments.activeAt(currentTime)
-        val terminalCredits = activeSegment?.isTerminalCredits(totalTime, fittingSegments) == true
-        val creditsOffer = autoNextAtCredits && terminalCredits && !isLocked &&
-            !isInPictureInPicture && !showSettingsDialog
-        val latestTimedCreditsChanged by rememberUpdatedState(onTimedCreditsChanged)
-        LaunchedEffect(videoUrl, creditsOffer) {
-            latestTimedCreditsChanged(creditsOffer)
+        // Skip intro / recap / credits. AniSkip segments show whenever playback is inside one; without
+        // them, a manual jump is offered early in the video while the controls are up.
+        var manualSkipUsed by remember(videoUrl) { mutableStateOf(false) }
+        val fittingSegments = remember(skipSegments, totalTime / 10_000) { skipSegments.forDuration(totalTime) }
+        val activeSegment = fittingSegments.firstOrNull { currentTime >= it.startMs && currentTime < it.endMs - 1_000 }
+        val latestCreditsDetected by rememberUpdatedState(onCreditsDetected)
+        LaunchedEffect(videoUrl, activeSegment?.type) {
+            if (activeSegment?.type == SkipType.CREDITS) {
+                latestCreditsDetected?.invoke()
+            }
         }
-        DisposableEffect(videoUrl) {
-            onDispose { latestTimedCreditsChanged(false) }
-        }
+        val offerManualSkip = skipSegments.isEmpty() && !manualSkipUsed && areControlsVisible &&
+            totalTime > MANUAL_SKIP_MS * 4 && currentTime in 5_000L..MANUAL_SKIP_WINDOW_MS
+        val skipLabel = activeSegment?.let { stringResource(it.type.labelRes) } ?: stringResource(R.string.player_skip_seconds, MANUAL_SKIP_MS / 1_000)
         val skipFocusRequester = remember { FocusRequester() }
-        LaunchedEffect(dpadControls, activeSegment, showSkipButton, showSettingsDialog, creditsOffer) {
-            if (dpadControls && showSkipButton && activeSegment != null && !showSettingsDialog && !creditsOffer &&
-                !isLocked && !isInPictureInPicture && !areControlsVisible) {
+        LaunchedEffect(dpadControls, activeSegment?.type, showSkipButton, showSettingsDialog) {
+            if (dpadControls && showSkipButton && activeSegment?.type == SkipType.CREDITS && !showSettingsDialog) {
                 delay(100)
                 runCatching { skipFocusRequester.requestFocus() }
             }
         }
-        // No timed metadata means no automatic skip prompt. Ordinary seek controls still work.
         AnimatedVisibility(
-            visible = showSkipButton && activeSegment != null && !creditsOffer && !isLocked &&
+            visible = showSkipButton && (activeSegment != null || offerManualSkip) && !isLocked &&
                 !isInPictureInPicture && !showSettingsDialog,
             enter = slideInHorizontally { it / 2 } + fadeIn(),
             exit = slideOutHorizontally { it / 2 } + fadeOut(),
@@ -2074,15 +2032,16 @@ fun ExoPlayerView(
         ) {
             Button(
                 onClick = {
-                    // Recheck the real clock: an exiting animation is never allowed to skip a scene.
-                    val segment = fittingSegments.activeAt(exoPlayer.currentPosition)
-                    if (segment != null) {
-                        if (segment.isTerminalCredits(totalTime, fittingSegments) && onNextClick != null) {
-                            onNextClick()
-                        } else {
-                            exoPlayer.seekTo(segment.endMs.coerceAtMost(totalTime))
-                            currentTime = segment.endMs.coerceAtMost(totalTime)
-                        }
+                    if (activeSegment?.type == SkipType.CREDITS && onNextClick != null) {
+                        // A credit segment ending at the end of a file cannot seek past itself.
+                        // Go directly to the available next episode instead of seeking nowhere.
+                        onNextClick()
+                    } else {
+                        val target = activeSegment?.endMs ?: (exoPlayer.currentPosition + MANUAL_SKIP_MS)
+                        val boundedTarget = if (totalTime > 0L) target.coerceIn(0L, totalTime) else target
+                        exoPlayer.seekTo(boundedTarget)
+                        currentTime = boundedTarget
+                        if (activeSegment == null) manualSkipUsed = true
                     }
                 },
                 modifier = Modifier.focusRequester(skipFocusRequester),
@@ -2094,7 +2053,7 @@ fun ExoPlayerView(
             ) {
                 Icon(Icons.Default.SkipNext, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(activeSegment?.let { stringResource(it.type.labelRes) }.orEmpty(), fontWeight = FontWeight.Bold)
+                Text(skipLabel, fontWeight = FontWeight.Bold)
             }
         }
 
@@ -2168,14 +2127,7 @@ fun ExoPlayerView(
                 volumeBoostPercent = volumeBoostPercent,
                 videoShaders = videoShaders,
                 zoomToFill = zoomToFill,
-                zoomToFillAvailable = canZoomToFill(),
-                smartSkip = smartSkip?.let {
-                    SmartSkipEditorModel(totalTime, currentTime, skipSegments, it.learning, it.canLearn,
-                        it.canAnalyzeAudio, it.audioStatus, it.onLearning, {
-                            exoPlayer.pause()
-                            it.onAnalyzeAudio()
-                        }, it.onSave)
-                }
+                zoomToFillAvailable = canZoomToFill()
             ),
             actions = PlayerSettingsActions(
                 sources = sourceActions,

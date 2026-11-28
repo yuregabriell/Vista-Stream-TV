@@ -125,15 +125,6 @@ import com.ivor.openstream.presentation.catalog.VistaStreamMime
 import com.ivor.openstream.presentation.player.components.ExoPlayerView
 import com.ivor.openstream.presentation.player.components.MANUAL_SKIP_MS
 import com.ivor.openstream.domain.model.forDuration
-import com.ivor.openstream.domain.model.SkipSegment
-import com.ivor.openstream.domain.model.SkipType
-import com.ivor.openstream.domain.model.combineSkipSegments
-import com.ivor.openstream.domain.model.activeAt
-import com.ivor.openstream.data.recognition.*
-import com.ivor.openstream.presentation.player.components.SmartSkipEditorModel
-import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.CancellationException
 import com.ivor.openstream.data.settings.PipAction
 import com.ivor.openstream.presentation.player.components.CastDeviceSheet
 import com.ivor.openstream.presentation.player.components.CastPlaybackView
@@ -281,67 +272,7 @@ fun PlayerScreen(
     // Hold playback until the saved position and source format are known.
     val videoUrl = (localVideoUrl ?: activeServer?.url)
         ?.takeIf { startPositionMs != null && !inspectingSource }
-    var showUpNext by remember(tmdbId, season, episode, videoUrl) { mutableStateOf(false) }
-    var timedCreditsActive by remember(tmdbId, season, episode, videoUrl) { mutableStateOf(false) }
-    var measuredDuration by remember(tmdbId, season, episode, videoUrl) { mutableStateOf(0L) }
-    var catalogSegments by remember(tmdbId, season, episode, videoUrl, measuredDuration) { mutableStateOf<List<SkipSegment>>(emptyList()) }
-    val recognitionStore = remember(context) { RecognitionStore(context) }
-    val recognitionScope = rememberCoroutineScope()
-    val safePhone = !tvControls && !com.ivor.openstream.presentation.tv.TvDetect.isTv(context)
-    var recognitionEnabled by remember { mutableStateOf(recognitionStore.enabled) }
-    val markerKey = remember(mediaType, tmdbId, season, episode, videoUrl, measuredDuration) {
-        videoUrl?.let { MarkerKey.create(mediaType, tmdbId, season, episode, it, measuredDuration) }
-    }
-    var savedMarkers by remember(markerKey) { mutableStateOf<List<SavedMarker>>(emptyList()) }
-    var visualTemplates by remember(markerKey) { mutableStateOf<List<IntroTemplate>>(emptyList()) }
-    var audioStatus by remember(markerKey) { mutableStateOf("") }
-    var audioRequested by remember(markerKey) { mutableStateOf(false) }
-    var pendingSync by remember(markerKey) { mutableStateOf(0) }
-    val baseSegments = remember(activeServer?.skipSegments, catalogSegments, measuredDuration) {
-        combineSkipSegments(activeServer?.skipSegments.orEmpty(), catalogSegments, measuredDuration)
-    }
-    val skipSegments = remember(baseSegments, savedMarkers, measuredDuration) {
-        applyMarkers(baseSegments, savedMarkers, measuredDuration)
-    }
-    LaunchedEffect(markerKey, pendingSync) {
-        val key = markerKey ?: return@LaunchedEffect
-        savedMarkers = recognitionStore.load(key, sync = false)
-        // Never compete with startup for bandwidth on the TV.
-        kotlinx.coroutines.delay(3_000L)
-        savedMarkers = recognitionStore.load(key)
-    }
-    LaunchedEffect(markerKey, safePhone) {
-        val key = markerKey ?: return@LaunchedEffect
-        if (safePhone && mediaType == "tv") visualTemplates = recognitionStore.templates(key, "vision")
-    }
-    val visualMatcher = remember(markerKey, visualTemplates, recognitionEnabled) { RecognitionMatcher(episode, visualTemplates) }
-    val knownIntro = skipSegments.firstOrNull { it.type == SkipType.INTRO }
-        ?.takeUnless { savedMarkers.any { marker -> marker.type == SkipType.INTRO && marker.mode == "learned" } }
-    val hiddenIntro = savedMarkers.any { it.type == SkipType.INTRO && it.mode == "hide" }
-    val saveMarker: (SkipType, String, Long, Long) -> Unit = { type, mode, start, end ->
-        val key = markerKey
-        if (key != null) recognitionScope.launch {
-            try {
-                val result = recognitionStore.save(key, type, mode, start, end)
-                savedMarkers = result
-                pendingSync++
-            } catch (e: CancellationException) { throw e }
-              catch (_: Exception) { android.widget.Toast.makeText(context, "Marcação inválida.", android.widget.Toast.LENGTH_SHORT).show() }
-        }
-    }
-    val recognitionEditor = markerKey?.let {
-        SmartSkipEditorModel(measuredDuration, 0, skipSegments, recognitionEnabled,
-            safePhone && mediaType == "tv", safePhone && mediaType == "tv" &&
-                android.net.Uri.parse(videoUrl ?: "").scheme in setOf("file", "content"),
-            audioStatus, { enabled -> recognitionEnabled = enabled; recognitionStore.enabled = enabled },
-            { audioRequested = true }, saveMarker)
-    }
-    LaunchedEffect(tmdbId, season, episode, videoUrl, measuredDuration, mediaDetails?.id, isCasting) {
-        val details = mediaDetails ?: return@LaunchedEffect
-        if (videoUrl == null || measuredDuration <= 0L || details.id != tmdbId || isCasting || localMediaId != null) return@LaunchedEffect
-        kotlinx.coroutines.delay(3_000L)
-        catalogSegments = viewModel.loadSkipSegments(details, mediaType, season, episode, measuredDuration)
-    }
+    var showUpNext by remember(tmdbId, season, episode) { mutableStateOf(false) }
     var upNextDismissed by remember(tmdbId, season, episode) { mutableStateOf(false) }
 
     LaunchedEffect(videoUrl) {
@@ -364,34 +295,6 @@ fun PlayerScreen(
     // A TV never shows the phone's info panel under the video, not even while a source is found.
     val isImmersive = isFullscreen || isInPictureInPicture || tvControls
     var isVideoPlaying by remember { mutableStateOf(false) }
-    LaunchedEffect(markerKey, audioRequested, isVideoPlaying) {
-        val key = markerKey ?: return@LaunchedEffect
-        val url = videoUrl ?: return@LaunchedEffect
-        if (!audioRequested || !safePhone || mediaType != "tv" || isCasting || isVideoPlaying || hiddenIntro ||
-            android.net.Uri.parse(url).scheme !in setOf("file", "content")) return@LaunchedEffect
-        audioStatus = "A analisar áudio local..."
-        try {
-            val refs = recognitionStore.templates(key, "audio")
-            val matcher = RecognitionMatcher(episode, refs)
-            val intro = knownIntro
-            val samples = LocalAudioScanner.scan(context, url, intro?.startMs ?: 0L, intro?.endMs ?: SCAN_LIMIT_MS)
-            var found = false
-            for (sample in samples) {
-                val (template, candidate) = matcher.add(sample, intro, measuredDuration)
-                if (template != null) {
-                    recognitionStore.learn(key, "audio", template)
-                    audioStatus = "Assinatura de abertura aprendida."
-                    found = true; break
-                }
-                if (candidate != null && intro == null) {
-                    saveMarker(SkipType.INTRO, "learned", candidate.startMs, candidate.endMs)
-                    audioStatus = "Abertura semelhante encontrada."
-                    found = true; break
-                }
-            }
-            if (!found) audioStatus = "Sem correspondência confiável neste ficheiro."
-        } finally { audioRequested = false }
-    }
     var togglePlaybackSignal by remember { mutableIntStateOf(0) }
 
     PictureInPictureEffect(
@@ -410,11 +313,7 @@ fun PlayerScreen(
                 PipAction.REWIND -> player.seekTo((position - stepMs).coerceAtLeast(0L))
                 PipAction.FORWARD -> player.seekTo(position + stepMs)
                 PipAction.NEXT_EPISODE -> nextEpisode?.let { onEpisodeClick(it.season, it.episode) }
-                PipAction.SKIP_INTRO -> {
-                    skipSegments.forDuration(player.duration.coerceAtLeast(0L))
-                        .activeAt(position)?.takeIf { it.type == SkipType.INTRO || it.type == SkipType.RECAP }
-                        ?.let { player.seekTo(it.endMs) }
-                }
+                PipAction.SKIP_INTRO -> Unit // Playback recovery: no speculative skip.
             }
         }
     )
@@ -804,16 +703,8 @@ fun PlayerScreen(
                             onPositionChanged = { resumePositionMs = it },
                             onProgressChanged = { positionMs, durationMs ->
                                 viewModel.recordVisiblePlayback(currentUrl, positionMs, durationMs)
-                                if (durationMs > 0L && positionMs < durationMs - 1_000L) showUpNext = false
                             },
-                            onTimelineDuration = { duration ->
-                                if (duration > 0L && (measuredDuration == 0L || kotlin.math.abs(measuredDuration - duration) > 1_000L)) {
-                                    measuredDuration = duration
-                                }
-                            },
-                            onTimedCreditsChanged = { active -> timedCreditsActive = active },
-                            autoNextAtCredits = nextEpisode != null && appSettings.autoPlayNext &&
-                                !upNextDismissed && sleepTimer == null,
+                            onCreditsDetected = null,
                             onPlaybackEnded = {
                                 // Always consumed, so a sleep-timer stop never leaks into the next ending.
                                 val stoppedBySleepTimer = viewModel.consumeEndedBySleepTimer()
@@ -827,21 +718,9 @@ fun PlayerScreen(
                             preferredSubtitleLanguage = preferredSubtitleLanguage,
                             onSubtitleLanguageChosen = viewModel::setPreferredSubtitleLanguage,
                             // Times from the source itself beat AniSkip's crowd-sourced ones.
-                            skipSegments = skipSegments,
-                            smartSkip = recognitionEditor,
-                            visualRecognition = safePhone && recognitionEnabled && markerKey != null &&
-                                mediaType == "tv" && !hiddenIntro && !isCasting && !audioRequested &&
-                                savedMarkers.none { it.type == SkipType.INTRO && it.mode == "learned" },
-                            onVisualSample = { sample ->
-                                val key = markerKey
-                                if (key != null) {
-                                    val (template, candidate) = visualMatcher.add(sample, knownIntro, measuredDuration)
-                                    if (template != null) recognitionScope.launch { recognitionStore.learn(key, "vision", template) }
-                                    if (candidate != null && knownIntro == null)
-                                        saveMarker(SkipType.INTRO, "learned", candidate.startMs, candidate.endMs)
-                                }
-                            },
-                            showSkipButton = appSettings.showSkipButton,
+                            // Recovery build: isolate player from every new timing/recognition lookup.
+                            skipSegments = emptyList(),
+                            showSkipButton = false,
                             episodes = if (mediaType == "movie") emptyList() else seasonEpisodes,
                             currentEpisodeNumber = episode,
                             episodeProgress = episodeProgress,
@@ -862,7 +741,7 @@ fun PlayerScreen(
                             onAudioLanguageChosen = viewModel::setPreferredAudioLanguage,
                             onCaptionSettingsChange = viewModel::updateCaptionSettings,
                             onPlaybackError = { error ->
-                                if (!isLocalOrDownloaded && viewModel.activeServer.value?.url == currentUrl) {
+                                if (!isLocalOrDownloaded) {
                                     viewModel.onPlaybackError(error)
                                     showServerPicker = viewModel.activeServer.value == null
                                 }
@@ -1084,9 +963,7 @@ fun PlayerScreen(
                 }
             }
             val target = nextEpisode
-            val creditsOffer = timedCreditsActive && !isCasting && appSettings.autoPlayNext &&
-                !upNextDismissed && sleepTimer == null
-            if ((showUpNext || creditsOffer) && target != null && !isInPictureInPicture) {
+            if (showUpNext && target != null && !isInPictureInPicture) {
                 UpNextOverlay(
                     target = target,
                     onPlayNow = {
@@ -1097,7 +974,7 @@ fun PlayerScreen(
                         upNextDismissed = true
                         showUpNext = false
                     },
-                    autoAdvance = showUpNext || (creditsOffer && isVideoPlaying),
+                    autoAdvance = true,
                     tvControls = tvControls,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)

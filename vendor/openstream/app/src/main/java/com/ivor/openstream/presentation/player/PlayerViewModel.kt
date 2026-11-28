@@ -148,6 +148,10 @@ class PlayerViewModel @Inject constructor(
     suspend fun loadSubtitleText(url: String, headers: Map<String, String>): String =
         subtitleFetcher.fetchText(url, headers)
 
+    /** Intro/recap/credits times for the current anime episode; empty when unknown. */
+    private val _skipSegments = MutableStateFlow<List<SkipSegment>>(emptyList())
+    val skipSegments: StateFlow<List<SkipSegment>> = _skipSegments.asStateFlow()
+
     /** Seek step, default speed and auto-play from Settings. */
     val appSettings: StateFlow<AppSettings> = appSettingsStore.settings
 
@@ -592,6 +596,7 @@ class PlayerViewModel @Inject constructor(
         _currentEpisode.value = null
         _onlineSubtitles.value = emptyList()
         _savedSubtitles.value = emptyList<SubtitleDto>() to emptySet()
+        _skipSegments.value = emptyList()
         _nextEpisodes.value = emptyList()
         _seasonEpisodes.value = emptyList()
         _title.value = mediaType to tmdbId
@@ -695,14 +700,6 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    suspend fun loadSkipSegments(details: AnimeDetailsDto, mediaType: String, season: Int, episode: Int, durationMs: Long): List<SkipSegment> {
-        val identity = MediaIdentity(
-            tmdbId = details.id, tmdbType = mediaType, title = details.name,
-            season = season, episode = episode, year = details.date.take(4).toIntOrNull()
-        )
-        return skipTimesRepository.segmentsFor(identity, durationMs, details.isAnime())
-    }
-
     private suspend fun findNextEpisode(
         tmdbId: Int,
         seasonNumber: Int,
@@ -753,12 +750,13 @@ class PlayerViewModel @Inject constructor(
     fun selectServer(serverId: String) {
         val server = availableServers().firstOrNull { it.id == serverId } ?: return
         userChosenServerId = serverId
-        switchedFrom = _activeServer.value?.takeIf { it.id != serverId && player.isPlaying }
+        switchedFrom = _activeServer.value?.takeIf { it.id != serverId }
         failedServerIds.remove(serverId)
         automaticFailovers = 0
         _activeServer.value = server
         setActiveId(serverId)
-        // Persist only when playback is actually ready (onPlaybackReady).
+        // Remembered as working only once it plays (onPlaybackReady).
+        currentIdentity?.let { streamingRepository.rememberServer(it, server) }
     }
 
     fun onPlaybackReady() {
@@ -809,9 +807,6 @@ class PlayerViewModel @Inject constructor(
         )
         val failed = _activeServer.value ?: return
         failedServerIds += failed.id
-        if (userChosenServerId == failed.id) userChosenServerId = null
-        playbackStarted = false
-        if (error == null) _playerEvents.tryEmit("A conexão não iniciou ou deixou de responder.")
         // Its links may have expired: the next open of this episode searches the sources again.
         currentIdentity?.let { streamingRepository.forgetResolvedServer(it, failed) }
         // A source the user picked by hand (often a dub) failed: go back to what was playing rather
