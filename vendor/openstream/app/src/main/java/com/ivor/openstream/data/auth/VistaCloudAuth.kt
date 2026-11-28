@@ -272,6 +272,24 @@ class VistaCloudAuth(context: Context) {
         return PollResult(false)
     }
 
+    fun skipMarkers(episodeKey: String, cut: String, duration: Long): JSONArray {
+        require(episodeKey.matches(Regex("(tv|movie):[0-9]+:[0-9]+:[0-9]+")) && cut.matches(Regex("[0-9a-f]{64}")))
+        return JSONArray(request("GET", "/rest/v1/vs_skip_markers?select=segment_type,mode,start_ms,end_ms,client_updated_at&episode_key=eq." +
+            episodeKey + "&cut_hash=eq." + cut + "&duration_ms=eq." + duration, bearer = token()))
+    }
+
+    fun saveSkipMarker(episodeKey: String, cut: String, duration: Long, marker: JSONObject) {
+        val id = localUserId() ?: error("Conta indisponível")
+        val payload = JSONObject(marker.toString()).put("user_id", id).put("episode_key", episodeKey)
+            .put("cut_hash", cut).put("duration_ms", duration)
+        val request = Request.Builder().url(URL + "/rest/v1/vs_skip_markers?on_conflict=user_id,episode_key,cut_hash,duration_ms,segment_type")
+            .header("apikey", PUBLISHABLE_KEY).header("Authorization", "Bearer " + token())
+            .header("Prefer", "resolution=merge-duplicates,return=minimal")
+            .post(payload.toString().toRequestBody("application/json".toMediaType())).build()
+        OkHttpClient.Builder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
+            .newCall(request).execute().use { check(it.isSuccessful) { "Falha ao sincronizar marcações" } }
+    }
+
     fun cloudData(): JSONObject {
         val result = request("GET",
             "/rest/v1/vs_user_data?select=settings,favorites,progress,version,updated_at&limit=1",

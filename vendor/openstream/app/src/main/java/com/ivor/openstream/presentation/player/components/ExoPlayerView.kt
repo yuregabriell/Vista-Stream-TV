@@ -218,6 +218,9 @@ fun ExoPlayerView(
     onSubtitleLanguageChosen: (String) -> Unit = {},
     /** Intro/recap/credits times from AniSkip; empty falls back to a manual skip early on. */
     skipSegments: List<SkipSegment> = emptyList(),
+    smartSkip: SmartSkipEditorModel? = null,
+    visualRecognition: Boolean = false,
+    onVisualSample: (com.ivor.openstream.data.recognition.TimedHash) -> Unit = {},
     showSkipButton: Boolean = true,
     /** Leave the player screen with playback continuing in the mini player (swipe down inline). */
     onMinimize: () -> Unit = onBackClick,
@@ -266,6 +269,8 @@ fun ExoPlayerView(
     onPlayFromStart: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    var recognitionView by remember { mutableStateOf<PlayerView?>(null) }
+    val latestVisualSample by rememberUpdatedState(onVisualSample)
     // Read in composition for the track parser below, which runs in listener and
     // effect callbacks where stringResource cannot be called directly.
     val autoQualityLabel = stringResource(R.string.sheet_auto)
@@ -298,6 +303,24 @@ fun ExoPlayerView(
     // Bumped by every remote key press on the TV chrome, to restart its hide countdown.
     var controlsInteraction by remember { mutableIntStateOf(0) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    // Only sample the already-rendered surface on phones. No second decoder, no audio sink changes.
+    LaunchedEffect(videoUrl, recognitionView, visualRecognition, isPlaying, isBuffering, showSettingsDialog, isInPictureInPicture) {
+        if (!visualRecognition || dpadControls || liveTvMode ||
+            com.ivor.openstream.presentation.tv.TvDetect.isTv(context) ||
+            !isPlaying || isBuffering || showSettingsDialog || isInPictureInPicture) return@LaunchedEffect
+        val surface = recognitionView?.videoSurfaceView as? android.view.SurfaceView ?: return@LaunchedEffect
+        while (true) {
+            val pos = exoPlayer.currentPosition
+            if (pos > com.ivor.openstream.data.recognition.SCAN_LIMIT_MS) break
+            if (exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY &&
+                exoPlayer.playbackParameters.speed in 0.95f..1.05f && surface.holder.surface.isValid) {
+                val hash = captureRecognitionHash(surface)
+                if (hash != null && kotlin.math.abs(exoPlayer.currentPosition - pos) < 600L)
+                    latestVisualSample(com.ivor.openstream.data.recognition.TimedHash(pos, hash))
+            }
+            delay(com.ivor.openstream.data.recognition.SAMPLE_MS)
+        }
+    }
     var settingsInitialPage by remember { mutableStateOf(PlayerSettingsPage.MAIN) }
 
     // Settings State
@@ -1469,6 +1492,7 @@ fun ExoPlayerView(
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
+                    recognitionView = this
                     player = exoPlayer
                     smoothMotion?.let { bindSmoothMotion(it) }
                     layoutParams = FrameLayout.LayoutParams(
@@ -1489,6 +1513,7 @@ fun ExoPlayerView(
             },
             // Hand the video surface back so the mini player can take it over.
             onRelease = { view ->
+                if (recognitionView === view) recognitionView = null
                 view.unbindSmoothMotion()
                 view.player = null
             },
@@ -2133,7 +2158,14 @@ fun ExoPlayerView(
                 volumeBoostPercent = volumeBoostPercent,
                 videoShaders = videoShaders,
                 zoomToFill = zoomToFill,
-                zoomToFillAvailable = canZoomToFill()
+                zoomToFillAvailable = canZoomToFill(),
+                smartSkip = smartSkip?.let {
+                    SmartSkipEditorModel(totalTime, currentTime, skipSegments, it.learning, it.canLearn,
+                        it.canAnalyzeAudio, it.audioStatus, it.onLearning, {
+                            exoPlayer.pause()
+                            it.onAnalyzeAudio()
+                        }, it.onSave)
+                }
             ),
             actions = PlayerSettingsActions(
                 sources = sourceActions,

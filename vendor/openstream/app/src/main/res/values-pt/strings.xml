@@ -900,4 +900,5 @@
     <string name="player_previous_sources_notice_title">Fontes anteriores — por verificar</string>
     <string name="player_previous_sources_notice_desc">%1$d fonte(s) de uma pesquisa recente foram mantidas. Alguns links podem ter expirado; tenta outra fonte se a reprodução falhar.</string>
     <string name="player_skip_preview">Saltar prévia</string>
+    <string name="player_smart_skip">Vista Smart Skip</string>
 </resources>

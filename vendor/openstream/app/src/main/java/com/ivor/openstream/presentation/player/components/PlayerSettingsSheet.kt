@@ -186,7 +186,8 @@ enum class PlayerSettingsPage(val title: String, @StringRes val titleRes: Int) {
     SUBTITLES("Subtitles", R.string.sheet_subtitles),
     CAPTIONS("Caption style", R.string.sheet_caption_style),
     SLEEP("Sleep timer", R.string.sheet_sleep_timer),
-    EPISODES("Episodes", R.string.details_episodes)
+    EPISODES("Episodes", R.string.details_episodes),
+    SMART_SKIP("Vista Smart Skip", R.string.player_smart_skip)
 }
 
 val SPEED_OPTIONS = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
@@ -221,7 +222,8 @@ class PlayerSettingsModel(
     /** Whether the picture fills the screen, cropping the small band that does not fit. */
     val zoomToFill: Boolean = false,
     /** False when a fill would crop more of the picture than is worth losing, which hides the row. */
-    val zoomToFillAvailable: Boolean = false
+    val zoomToFillAvailable: Boolean = false,
+    val smartSkip: SmartSkipEditorModel? = null
 )
 
 class PlayerSettingsActions(
@@ -328,6 +330,7 @@ private fun ColumnScope.SettingsContent(
         ) {
             when (current) {
                 PlayerSettingsPage.MAIN -> mainPage(model, actions, onNavigate = { page = it })
+                PlayerSettingsPage.SMART_SKIP -> smartSkipPage(model.smartSkip)
                 PlayerSettingsPage.SOURCES -> sourcesPage(model.serversState, sourceFilter, sourceActions)
                 PlayerSettingsPage.AUDIO -> audioPage(model, actions, sourceActions, onDone = goHome)
                 PlayerSettingsPage.VOLUME_BOOST -> volumeBoostPage(model, actions)
@@ -361,6 +364,12 @@ private fun LazyListScope.mainPage(
     val isResolving = model.serversState is ServersState.Resolving
     val hasSubtitles = model.subtitleOptions.isNotEmpty()
     val rows = buildList {
+        if (model.smartSkip != null) add(MainRow(
+            icon = Icons.Default.AutoAwesome, key = "smart-skip",
+            title = { stringResource(R.string.player_smart_skip) },
+            value = { "${model.smartSkip.segments.size} marcações" },
+            onClick = { onNavigate(PlayerSettingsPage.SMART_SKIP) }
+        ))
         if (model.episodes.isNotEmpty()) {
             add(
                 MainRow(
