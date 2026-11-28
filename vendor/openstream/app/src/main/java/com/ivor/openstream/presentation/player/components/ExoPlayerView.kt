@@ -964,13 +964,14 @@ fun ExoPlayerView(
                 .setMimeType(mimeType)
                 .setMediaMetadata(mediaMetadata)
 
-    LaunchedEffect(videoUrl, remoteSubtitles) {
+    // Late subtitles must not restart a source still connecting. The existing
+    // subtitle selector can load sideloaded tracks without interrupting playback.
+    LaunchedEffect(videoUrl, mimeType, requestHeaders) {
         val currentMediaItem = exoPlayer.currentMediaItem
         val currentUri = currentMediaItem?.localConfiguration?.uri
         val newUri = android.net.Uri.parse(videoUrl)
         
         // Gzipped community subtitles can't be read by the player itself; they load on demand instead.
-        val embeddable = remoteSubtitles.filterNot { it.isSideloadOnly() }
 
         fun buildSubtitleConfigs(subs: List<SubtitleDto>): List<MediaItem.SubtitleConfiguration> {
             return subs.filterNot { it.isSideloadOnly() }.map { sub ->
@@ -990,7 +991,7 @@ fun ExoPlayerView(
         }
 
         // CASE 1: Video URL changed (Episode switch) -> Full Reset
-        if (currentUri != newUri) {
+        if (currentUri != newUri || exoPlayer.playbackState == Player.STATE_IDLE) {
             // A previous torrent's audio override must not silence another file.
             // Preserve the preferred language while returning track selection to Auto.
             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -1011,23 +1012,7 @@ fun ExoPlayerView(
             exoPlayer.play()
             isBuffering = true
         } 
-        // CASE 2: Subtitles arrived later (API finish) -> Hot Update
-        else if (embeddable.isNotEmpty() &&
-                 currentMediaItem?.localConfiguration?.subtitleConfigurations?.size != embeddable.size) {
-            
-            val currentPosition = exoPlayer.currentPosition
-            val wasPlaying = exoPlayer.isPlaying
-            
-            val mediaItemBuilder = buildMediaItem()
-            val configs = buildSubtitleConfigs(remoteSubtitles)
-            mediaItemBuilder.setSubtitleConfigurations(configs)
-            
-            // Replace media item without resetting position if possible
-            exoPlayer.setMediaItem(mediaItemBuilder.build(), false)
-            exoPlayer.prepare() // Need to re-prepare to discover new text tracks
-            if (wasPlaying) exoPlayer.play()
-            Log.i("PlayerSubtitles", "Sideloaded ${configs.size} subtitles successfully")
-        }
+
     }
 
     LaunchedEffect(exoPlayer, initialPlaybackSpeed) {
@@ -1052,12 +1037,17 @@ fun ExoPlayerView(
 
     // Polling for position updates. The parent keeps a lightweight checkpoint so
     // changing route after an error can resume instead of restarting the episode.
-    LaunchedEffect(exoPlayer) {
+    LaunchedEffect(exoPlayer, videoUrl) {
         var lastReportedPosition = initialPositionMs
+        var lastDurationReported = 0L
         while (true) {
             currentTime = exoPlayer.currentPosition
             totalTime = exoPlayer.duration.coerceAtLeast(0L)
-            if (totalTime > 0L && exoPlayer.playbackState == Player.STATE_READY) latestTimelineDuration(totalTime)
+            if (totalTime > 0L && exoPlayer.playbackState == Player.STATE_READY && totalTime != lastDurationReported &&
+                exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() == videoUrl) {
+                lastDurationReported = totalTime
+                latestTimelineDuration(totalTime)
+            }
             bufferPercentage = exoPlayer.bufferedPercentage
             if (kotlin.math.abs(currentTime - lastReportedPosition) >= 1_000L) {
                 latestPositionChanged(currentTime)
@@ -1114,8 +1104,27 @@ fun ExoPlayerView(
 
     val latestPlaybackError by rememberUpdatedState(onPlaybackError)
     val latestPlaybackReady by rememberUpdatedState(onPlaybackReady)
+    // Applies only to on-demand playback, not live TV or paused media. Do not
+    // mistake a slow but progressing connection for an immediate failure.
+    LaunchedEffect(exoPlayer, videoUrl, liveTvMode) {
+        if (liveTvMode) return@LaunchedEffect
+        val watchdog = com.ivor.openstream.presentation.player.PlaybackStartupWatchdog()
+        while (true) {
+            delay(1_000L)
+            val sameMedia = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() == videoUrl
+            val waiting = sameMedia && exoPlayer.playWhenReady &&
+                exoPlayer.playbackState == Player.STATE_BUFFERING
+            if (watchdog.sample(android.os.SystemClock.elapsedRealtime(), waiting,
+                    exoPlayer.bufferedPosition.coerceAtLeast(0L))) {
+                Log.w("PlayerStartup", "Playback buffer stopped advancing")
+                isBuffering = false
+                latestPlaybackError(null)
+                break
+            }
+        }
+    }
 
-    DisposableEffect(exoPlayer) {
+    DisposableEffect(exoPlayer, videoUrl) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
@@ -1144,7 +1153,8 @@ fun ExoPlayerView(
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                Log.e("PlayerError", "ExoPlayer Error: ${error.message}", error)
+                if (exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() != videoUrl) return
+                Log.e("PlayerError", "Playback error: ${error.errorCodeName}")
                 isBuffering = false
                 latestPlaybackError(error)
             }

@@ -306,6 +306,8 @@ fun PlayerScreen(
     LaunchedEffect(markerKey, pendingSync) {
         val key = markerKey ?: return@LaunchedEffect
         savedMarkers = recognitionStore.load(key, sync = false)
+        // Never compete with startup for bandwidth on the TV.
+        kotlinx.coroutines.delay(3_000L)
         savedMarkers = recognitionStore.load(key)
     }
     LaunchedEffect(markerKey, safePhone) {
@@ -337,6 +339,7 @@ fun PlayerScreen(
     LaunchedEffect(tmdbId, season, episode, videoUrl, measuredDuration, mediaDetails?.id, isCasting) {
         val details = mediaDetails ?: return@LaunchedEffect
         if (videoUrl == null || measuredDuration <= 0L || details.id != tmdbId || isCasting || localMediaId != null) return@LaunchedEffect
+        kotlinx.coroutines.delay(3_000L)
         catalogSegments = viewModel.loadSkipSegments(details, mediaType, season, episode, measuredDuration)
     }
     var upNextDismissed by remember(tmdbId, season, episode) { mutableStateOf(false) }
@@ -859,7 +862,7 @@ fun PlayerScreen(
                             onAudioLanguageChosen = viewModel::setPreferredAudioLanguage,
                             onCaptionSettingsChange = viewModel::updateCaptionSettings,
                             onPlaybackError = { error ->
-                                if (!isLocalOrDownloaded) {
+                                if (!isLocalOrDownloaded && viewModel.activeServer.value?.url == currentUrl) {
                                     viewModel.onPlaybackError(error)
                                     showServerPicker = viewModel.activeServer.value == null
                                 }

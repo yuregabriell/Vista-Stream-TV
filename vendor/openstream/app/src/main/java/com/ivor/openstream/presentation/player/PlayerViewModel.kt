@@ -753,13 +753,12 @@ class PlayerViewModel @Inject constructor(
     fun selectServer(serverId: String) {
         val server = availableServers().firstOrNull { it.id == serverId } ?: return
         userChosenServerId = serverId
-        switchedFrom = _activeServer.value?.takeIf { it.id != serverId }
+        switchedFrom = _activeServer.value?.takeIf { it.id != serverId && player.isPlaying }
         failedServerIds.remove(serverId)
         automaticFailovers = 0
         _activeServer.value = server
         setActiveId(serverId)
-        // Remembered as working only once it plays (onPlaybackReady).
-        currentIdentity?.let { streamingRepository.rememberServer(it, server) }
+        // Persist only when playback is actually ready (onPlaybackReady).
     }
 
     fun onPlaybackReady() {
@@ -810,6 +809,9 @@ class PlayerViewModel @Inject constructor(
         )
         val failed = _activeServer.value ?: return
         failedServerIds += failed.id
+        if (userChosenServerId == failed.id) userChosenServerId = null
+        playbackStarted = false
+        if (error == null) _playerEvents.tryEmit("A conexão não iniciou ou deixou de responder.")
         // Its links may have expired: the next open of this episode searches the sources again.
         currentIdentity?.let { streamingRepository.forgetResolvedServer(it, failed) }
         // A source the user picked by hand (often a dub) failed: go back to what was playing rather

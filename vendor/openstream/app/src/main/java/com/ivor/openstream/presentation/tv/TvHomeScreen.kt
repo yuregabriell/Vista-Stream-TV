@@ -33,6 +33,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,7 +97,8 @@ fun TvHomeScreen(
     onOpenExtensions: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: HomeViewModel = hiltViewModel(),
-    keylessViewModel: KeylessCatalogViewModel = hiltViewModel()
+    keylessViewModel: KeylessCatalogViewModel = hiltViewModel(),
+    hub: TvStreamingHubViewModel = hiltViewModel()
 ) {
     if (!keylessViewModel.hasTmdbKey) {
         KeylessCatalogScreen(modifier = modifier, onOpenSources = onOpenExtensions, viewModel = keylessViewModel)
@@ -108,15 +112,68 @@ fun TvHomeScreen(
             kotlinx.coroutines.delay(15L * 60 * 1000)
         }
     }
-    val uiState by viewModel.uiState.collectAsState()
-    val continueWatching by viewModel.continueWatching.collectAsState()
+    val defaultState by viewModel.uiState.collectAsState()
+    val selected by hub.selected.collectAsState()
+    val providerState by hub.feed.collectAsState()
+    val providers by hub.providers.collectAsState()
+    val directoryLoading by hub.loadingDirectory.collectAsState()
+    val providersEnabled by hub.enabled.collectAsState()
+    val history by viewModel.continueWatching.collectAsState()
+    var picker by remember { mutableStateOf(false) }
+    LaunchedEffect(providersEnabled) { if (!providersEnabled) hub.choose(null) }
+    // The default page is unchanged; no provider queries until a platform is chosen.
+    val uiState = if (selected == null) defaultState else providerState
+    val keys = remember(uiState) {
+        (uiState as? HomeUiState.Success)?.rails.orEmpty().flatMap { it.items }
+            .map { it.tvMediaType() to it.id }.toSet()
+    }
+    val continueWatching = if (selected == null) history else history.filter { (it.mediaType to it.tmdbId) in keys }
+    val openPicker = { picker = true; hub.loadDirectory() }
+    if (picker) {
+        Dialog(onDismissRequest = { picker = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            val first = remember { FocusRequester() }
+            androidx.compose.material3.Surface(
+                modifier = Modifier.fillMaxWidth(0.55f).fillMaxHeight(0.82f),
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)
+            ) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Selecione seu streaming", style = MaterialTheme.typography.titleLarge)
+                    Text("Catálogo de Portugal · TMDB / JustWatch", style = MaterialTheme.typography.bodySmall)
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item { Button(onClick={hub.choose(null); picker=false},modifier=Modifier.fillMaxWidth().focusRequester(first)) { Text("VistaStream · Todos") } }
+                        item { Button(onClick={picker=false; onOpenAnime()},modifier=Modifier.fillMaxWidth()) { Text("Animes") } }
+                        items(providers, key={it.providerId}) { provider ->
+                            Button(onClick={hub.choose(provider); picker=false},modifier=Modifier.fillMaxWidth()) {
+                                Text(provider.providerName, maxLines=1, overflow=TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (directoryLoading) item { Text("A carregar plataformas...") }
+                        else if (providers.isEmpty() && providersEnabled) item {
+                            Button(onClick=hub::loadDirectory) { Text("Tentar carregar plataformas") }
+                        }
+                        if (!providersEnabled) item { Text("Ativa as plataformas oficiais nas configurações.") }
+                    }
+                }
+            }
+            LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
+        }
+    }
 
     when (val state = uiState) {
-        HomeUiState.Loading -> TvLoading()
-        is HomeUiState.Error -> CatalogSetupError(onRetry = viewModel::refresh, onSaveKey = viewModel::configureCatalogKey, onOpenSources = onOpenExtensions)
+        HomeUiState.Loading -> if (selected == null) TvLoading() else Column(
+            Modifier.fillMaxSize().padding(start=TvLayout.ContentStart,top=24.dp)) {
+            TvPill("${selected?.providerName ?: "VistaStream"} ▾", onClick=openPicker)
+            TvLoading()
+        }
+        is HomeUiState.Error -> if (selected == null) CatalogSetupError(onRetry = viewModel::refresh, onSaveKey = viewModel::configureCatalogKey, onOpenSources = onOpenExtensions)
+            else Column(Modifier.fillMaxSize().padding(start=TvLayout.ContentStart,top=24.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                TvPill("${selected?.providerName ?: "VistaStream"} ▾", onClick=openPicker)
+                Text(state.message)
+                TvPill("Tentar novamente",onClick={hub.choose(selected)})
+            }
         is HomeUiState.Success -> {
-            val featured = remember(state.hero) { state.hero.firstOrNull { it.backdropPath != null } }
-            var focus by remember { mutableStateOf<HomeFocus?>(null) }
+            val featured = remember(state.hero, selected?.providerId) { state.hero.firstOrNull { it.backdropPath != null } }
+            var focus by remember(selected?.providerId) { mutableStateOf<HomeFocus?>(null) }
             // Moving quickly along a row should not flash every backdrop on the way.
             val shown by produceState<HomeFocus?>(featured?.let { HomeFocus.Title(it) }, featured) {
                 snapshotFlow { focus ?: featured?.let { HomeFocus.Title(it) } }
@@ -128,7 +185,10 @@ fun TvHomeScreen(
             val playRequester = remember { FocusRequester() }
             val homeScrollState = rememberLazyListState()
             var lastResetAtHome by remember { mutableIntStateOf(resetTopToken) }
-            LaunchedEffect(Unit) { runCatching { playRequester.requestFocus() } }
+            LaunchedEffect(selected?.providerId) {
+                homeScrollState.scrollToItem(0)
+                runCatching { playRequester.requestFocus() }
+            }
             LaunchedEffect(resetTopToken) {
                 if (lastResetAtHome != resetTopToken) {
                     lastResetAtHome = resetTopToken
@@ -165,12 +225,7 @@ fun TvHomeScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                Text(
-                                    "FILMES & SÉRIES",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                TvPill("ANIMES", onClick = onOpenAnime)
+                                TvPill("${selected?.providerName ?: "VistaStream · Todos"} ▾", onClick = openPicker)
                             }
                             Spacer(Modifier.height(14.dp))
                             InfoPanel(shown)
@@ -239,7 +294,7 @@ fun TvHomeScreen(
                                 }
                             }
                             // Browse after all curated rails, not squeezed into the top hero.
-                            item(key = "browse-catalog-footer") {
+                            if (selected == null) item(key = "browse-catalog-footer") {
                                 Column(
                                     modifier = Modifier.fillMaxWidth()
                                         .padding(

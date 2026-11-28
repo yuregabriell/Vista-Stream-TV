@@ -47,12 +47,15 @@ class TvStreamingProvidersAddon @Inject constructor(
     suspend fun directory(): List<WatchProviderDto> = directoryLock.withLock {
         if (!_enabled.value) return@withLock emptyList()
         directory?.let { return@withLock it }
-        val movies = runCatching { api.movieWatchProviderDirectory(region).results }.getOrDefault(emptyList())
-        val series = runCatching { api.tvWatchProviderDirectory(region).results }.getOrDefault(emptyList())
+        suspend fun attempt(block: suspend () -> List<WatchProviderDto>): List<WatchProviderDto> =
+            try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { emptyList() }
+        val movies = attempt { api.movieWatchProviderDirectory(region).results }
+        val series = attempt { api.tvWatchProviderDirectory(region).results }
         val both = (movies + series)
             .distinctBy { it.providerId }
             .sortedWith(compareBy<WatchProviderDto> { it.displayPriority }.thenBy { it.providerName })
-        directory = both
+        if (movies.isNotEmpty() && series.isNotEmpty()) directory = both
         both
     }
 }

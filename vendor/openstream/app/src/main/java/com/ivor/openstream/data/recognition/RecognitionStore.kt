@@ -49,8 +49,8 @@ class RecognitionStore(context: Context) {
     private val prefs = app.getSharedPreferences("vista_recognition_v1", Context.MODE_PRIVATE)
     private val account = cloud.localUserId().orEmpty()
     var enabled: Boolean
-        get() = prefs.getBoolean("enabled", true)
-        set(value) { prefs.edit().putBoolean("enabled", value).apply() }
+        get() = prefs.getBoolean("enabled_opt_in_v2", false)
+        set(value) { prefs.edit().putBoolean("enabled_opt_in_v2", value).apply() }
     private fun prefix(key: MarkerKey) = "marker:$account:${key.storageKey}:"
     private fun templateKey(key: MarkerKey, kind: String) = "template:$account:${key.seriesKey}:$kind"
 
