@@ -148,10 +148,6 @@ class PlayerViewModel @Inject constructor(
     suspend fun loadSubtitleText(url: String, headers: Map<String, String>): String =
         subtitleFetcher.fetchText(url, headers)
 
-    /** Intro/recap/credits times for the current anime episode; empty when unknown. */
-    private val _skipSegments = MutableStateFlow<List<SkipSegment>>(emptyList())
-    val skipSegments: StateFlow<List<SkipSegment>> = _skipSegments.asStateFlow()
-
     /** Seek step, default speed and auto-play from Settings. */
     val appSettings: StateFlow<AppSettings> = appSettingsStore.settings
 
@@ -596,7 +592,6 @@ class PlayerViewModel @Inject constructor(
         _currentEpisode.value = null
         _onlineSubtitles.value = emptyList()
         _savedSubtitles.value = emptyList<SubtitleDto>() to emptySet()
-        _skipSegments.value = emptyList()
         _nextEpisodes.value = emptyList()
         _seasonEpisodes.value = emptyList()
         _title.value = mediaType to tmdbId
@@ -641,9 +636,6 @@ class PlayerViewModel @Inject constructor(
                     )
                     currentIdentity = identity
                     if (resolveStreams) startResolution(identity)
-                    if (details.isAnime()) {
-                        launch { loadSkipSegments(details, mediaType, seasonNumber, currentEpisodeNumber) }
-                    }
                 }.onFailure {
                     if (resolveStreams) _serversState.value = ServersState.Empty(emptyList())
                 }
@@ -703,22 +695,12 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    private suspend fun loadSkipSegments(details: AnimeDetailsDto, mediaType: String, season: Int, episode: Int) {
-        val isMovie = mediaType == "movie"
-        // Later seasons are separate AniSkip/MAL entries, told apart by the year they started.
-        val seasonYear = if (isMovie || season <= 1) {
-            null
-        } else {
-            details.seasons?.firstOrNull { it.seasonNumber == season }?.airDate?.take(4)?.toIntOrNull()
-        }
+    suspend fun loadSkipSegments(details: AnimeDetailsDto, mediaType: String, season: Int, episode: Int, durationMs: Long): List<SkipSegment> {
         val identity = MediaIdentity(
-            tmdbId = details.id,
-            tmdbType = mediaType,
-            title = details.name,
-            season = season,
-            episode = episode
+            tmdbId = details.id, tmdbType = mediaType, title = details.name,
+            season = season, episode = episode, year = details.date.take(4).toIntOrNull()
         )
-        _skipSegments.value = skipTimesRepository.segmentsFor(identity, seasonYear)
+        return skipTimesRepository.segmentsFor(identity, durationMs, details.isAnime())
     }
 
     private suspend fun findNextEpisode(

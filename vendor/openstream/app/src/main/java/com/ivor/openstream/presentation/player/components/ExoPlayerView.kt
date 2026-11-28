@@ -156,6 +156,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import com.ivor.openstream.data.streaming.BROWSER_USER_AGENT
 import com.ivor.openstream.domain.model.SkipType
 import com.ivor.openstream.domain.model.forDuration
+import com.ivor.openstream.domain.model.activeAt
+import com.ivor.openstream.domain.model.isTerminalCredits
 import com.ivor.openstream.data.subtitles.SavedSubtitleRepository
 import com.ivor.openstream.data.subtitles.SubtitleCue
 import com.ivor.openstream.data.repository.SubSourceRepository
@@ -188,8 +190,10 @@ fun ExoPlayerView(
     onPositionChanged: (Long) -> Unit = {},
     onProgressChanged: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     onPlaybackEnded: () -> Unit = {},
-    /** Called once when timed credit markers become active (TV Up Next). */
-    onCreditsDetected: (() -> Unit)? = null,
+    /** Timeline state, including leaving a credit window after seek or playback. */
+    onTimedCreditsChanged: (Boolean) -> Unit = {},
+    onTimelineDuration: (Long) -> Unit = {},
+    autoNextAtCredits: Boolean = false,
     onIsPlayingChanged: (Boolean) -> Unit = {},
     isInPictureInPicture: Boolean = false,
     togglePlaybackSignal: Int = 0,
@@ -1012,6 +1016,7 @@ fun ExoPlayerView(
 
     val latestPositionChanged by rememberUpdatedState(onPositionChanged)
     val latestProgressChanged by rememberUpdatedState(onProgressChanged)
+    val latestTimelineDuration by rememberUpdatedState(onTimelineDuration)
     val latestPlaybackEnded by rememberUpdatedState(onPlaybackEnded)
     val latestIsPlayingChanged by rememberUpdatedState(onIsPlayingChanged)
 
@@ -1029,6 +1034,7 @@ fun ExoPlayerView(
         while (true) {
             currentTime = exoPlayer.currentPosition
             totalTime = exoPlayer.duration.coerceAtLeast(0L)
+            if (totalTime > 0L && exoPlayer.playbackState == Player.STATE_READY) latestTimelineDuration(totalTime)
             bufferPercentage = exoPlayer.bufferedPercentage
             if (kotlin.math.abs(currentTime - lastReportedPosition) >= 1_000L) {
                 latestPositionChanged(currentTime)
@@ -2000,29 +2006,30 @@ fun ExoPlayerView(
             )
         }
 
-        // Skip intro / recap / credits. AniSkip segments show whenever playback is inside one; without
-        // them, a manual jump is offered early in the video while the controls are up.
-        var manualSkipUsed by remember(videoUrl) { mutableStateOf(false) }
-        val fittingSegments = remember(skipSegments, totalTime / 10_000) { skipSegments.forDuration(totalTime) }
-        val activeSegment = fittingSegments.firstOrNull { currentTime >= it.startMs && currentTime < it.endMs - 1_000 }
-        val latestCreditsDetected by rememberUpdatedState(onCreditsDetected)
-        LaunchedEffect(videoUrl, activeSegment?.type) {
-            if (activeSegment?.type == SkipType.CREDITS) {
-                latestCreditsDetected?.invoke()
-            }
+        // Use the media clock, not wall time or a guessed opening duration.
+        val fittingSegments = remember(skipSegments, totalTime) { skipSegments.forDuration(totalTime) }
+        val activeSegment = fittingSegments.activeAt(currentTime)
+        val terminalCredits = activeSegment?.isTerminalCredits(totalTime, fittingSegments) == true
+        val creditsOffer = autoNextAtCredits && terminalCredits && !isLocked &&
+            !isInPictureInPicture && !showSettingsDialog
+        val latestTimedCreditsChanged by rememberUpdatedState(onTimedCreditsChanged)
+        LaunchedEffect(videoUrl, creditsOffer) {
+            latestTimedCreditsChanged(creditsOffer)
         }
-        val offerManualSkip = skipSegments.isEmpty() && !manualSkipUsed && areControlsVisible &&
-            totalTime > MANUAL_SKIP_MS * 4 && currentTime in 5_000L..MANUAL_SKIP_WINDOW_MS
-        val skipLabel = activeSegment?.let { stringResource(it.type.labelRes) } ?: stringResource(R.string.player_skip_seconds, MANUAL_SKIP_MS / 1_000)
+        DisposableEffect(videoUrl) {
+            onDispose { latestTimedCreditsChanged(false) }
+        }
         val skipFocusRequester = remember { FocusRequester() }
-        LaunchedEffect(dpadControls, activeSegment?.type, showSkipButton, showSettingsDialog) {
-            if (dpadControls && showSkipButton && activeSegment?.type == SkipType.CREDITS && !showSettingsDialog) {
+        LaunchedEffect(dpadControls, activeSegment, showSkipButton, showSettingsDialog, creditsOffer) {
+            if (dpadControls && showSkipButton && activeSegment != null && !showSettingsDialog && !creditsOffer &&
+                !isLocked && !isInPictureInPicture && !areControlsVisible) {
                 delay(100)
                 runCatching { skipFocusRequester.requestFocus() }
             }
         }
+        // No timed metadata means no automatic skip prompt. Ordinary seek controls still work.
         AnimatedVisibility(
-            visible = showSkipButton && (activeSegment != null || offerManualSkip) && !isLocked &&
+            visible = showSkipButton && activeSegment != null && !creditsOffer && !isLocked &&
                 !isInPictureInPicture && !showSettingsDialog,
             enter = slideInHorizontally { it / 2 } + fadeIn(),
             exit = slideOutHorizontally { it / 2 } + fadeOut(),
@@ -2032,16 +2039,15 @@ fun ExoPlayerView(
         ) {
             Button(
                 onClick = {
-                    if (activeSegment?.type == SkipType.CREDITS && onNextClick != null) {
-                        // A credit segment ending at the end of a file cannot seek past itself.
-                        // Go directly to the available next episode instead of seeking nowhere.
-                        onNextClick()
-                    } else {
-                        val target = activeSegment?.endMs ?: (exoPlayer.currentPosition + MANUAL_SKIP_MS)
-                        val boundedTarget = if (totalTime > 0L) target.coerceIn(0L, totalTime) else target
-                        exoPlayer.seekTo(boundedTarget)
-                        currentTime = boundedTarget
-                        if (activeSegment == null) manualSkipUsed = true
+                    // Recheck the real clock: an exiting animation is never allowed to skip a scene.
+                    val segment = fittingSegments.activeAt(exoPlayer.currentPosition)
+                    if (segment != null) {
+                        if (segment.isTerminalCredits(totalTime, fittingSegments) && onNextClick != null) {
+                            onNextClick()
+                        } else {
+                            exoPlayer.seekTo(segment.endMs.coerceAtMost(totalTime))
+                            currentTime = segment.endMs.coerceAtMost(totalTime)
+                        }
                     }
                 },
                 modifier = Modifier.focusRequester(skipFocusRequester),
@@ -2053,7 +2059,7 @@ fun ExoPlayerView(
             ) {
                 Icon(Icons.Default.SkipNext, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(skipLabel, fontWeight = FontWeight.Bold)
+                Text(activeSegment?.let { stringResource(it.type.labelRes) }.orEmpty(), fontWeight = FontWeight.Bold)
             }
         }
 

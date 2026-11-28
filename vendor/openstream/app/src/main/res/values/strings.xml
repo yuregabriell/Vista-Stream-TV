@@ -1091,4 +1091,5 @@
     <string name="vista_id_title">Vista ID</string>
     <string name="player_previous_sources_notice_title">Previous sources — verification needed</string>
     <string name="player_previous_sources_notice_desc">%1$d source(s) from a recent search were kept. Some links may have expired; retry or select another if playback fails.</string>
+    <string name="player_skip_preview">Skip preview</string>
 </resources>

@@ -6,21 +6,46 @@ import com.ivor.openstream.R
 enum class SkipType(val label: String, @StringRes val labelRes: Int) {
     INTRO("Skip intro", R.string.player_skip_intro),
     RECAP("Skip recap", R.string.player_skip_recap),
-    CREDITS("Skip credits", R.string.player_skip_credits)
+    CREDITS("Skip credits", R.string.player_skip_credits),
+    PREVIEW("Skip preview", R.string.player_skip_preview)
 }
 
-/**
- * A stretch of an episode the player offers to jump past. [episodeLengthMs] is the length of the
- * file the submitter timed (0 when unknown); cuts of different lengths have different times.
- */
-data class SkipSegment(val type: SkipType, val startMs: Long, val endMs: Long, val episodeLengthMs: Long = 0L)
+/** A window for the exact episode/cut. Unverified crowd markers must not auto-advance. */
+data class SkipSegment(
+    val type: SkipType,
+    val startMs: Long,
+    val endMs: Long,
+    val episodeLengthMs: Long = 0L,
+    val autoNextSafe: Boolean = false
+)
 
-/**
- * The segments that fit a video [durationMs] long: per type, the submission timed on the file
- * closest in length. Before the duration is known the first submission of each type is used.
- */
-fun List<SkipSegment>.forDuration(durationMs: Long): List<SkipSegment> =
-    groupBy { it.type }.values.mapNotNull { sameType ->
-        if (durationMs <= 0L) sameType.firstOrNull()
-        else sameType.minByOrNull { if (it.episodeLengthMs > 0) kotlin.math.abs(it.episodeLengthMs - durationMs) else Long.MAX_VALUE / 2 }
-    }.filter { durationMs <= 0L || it.startMs < durationMs }.sortedBy { it.startMs }
+private const val DURATION_TOLERANCE_MS = 2_000L
+
+/** Keep all distinct windows, reject incompatible cuts, never extrapolate unknown duration. */
+fun List<SkipSegment>.forDuration(durationMs: Long): List<SkipSegment> {
+    if (durationMs <= 0L) return emptyList()
+    return filter {
+        it.startMs >= 0 && it.endMs > it.startMs && it.startMs < durationMs &&
+            it.endMs <= durationMs + DURATION_TOLERANCE_MS &&
+            (it.episodeLengthMs == 0L || kotlin.math.abs(it.episodeLengthMs - durationMs) <= DURATION_TOLERANCE_MS)
+    }.map { it.copy(endMs = it.endMs.coerceAtMost(durationMs)) }
+        .distinctBy { Triple(it.type, it.startMs, it.endMs) }.sortedBy { it.startMs }
+}
+
+/** Source-specific timestamps take precedence per type, not over the whole episode. */
+fun combineSkipSegments(source: List<SkipSegment>, catalog: List<SkipSegment>, durationMs: Long): List<SkipSegment> {
+    val native = source.forDuration(durationMs)
+        .map { it.copy(autoNextSafe = it.type == SkipType.CREDITS) }
+    return (native + catalog.forDuration(durationMs).filter { candidate ->
+        native.none { it.type == candidate.type }
+    }).sortedBy { it.startMs }
+}
+
+fun List<SkipSegment>.activeAt(positionMs: Long): SkipSegment? =
+    firstOrNull { positionMs >= it.startMs && positionMs < it.endMs }
+
+/** No early next when credits end before the media ends or another known segment follows. */
+fun SkipSegment.isTerminalCredits(durationMs: Long, segments: List<SkipSegment>): Boolean =
+    type == SkipType.CREDITS && autoNextSafe && durationMs > 0 &&
+        endMs in (durationMs - 1_000L).coerceAtLeast(0L)..durationMs &&
+        segments.none { it != this && it.startMs >= startMs && it.type != SkipType.CREDITS }

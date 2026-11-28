@@ -125,6 +125,10 @@ import com.ivor.openstream.presentation.catalog.VistaStreamMime
 import com.ivor.openstream.presentation.player.components.ExoPlayerView
 import com.ivor.openstream.presentation.player.components.MANUAL_SKIP_MS
 import com.ivor.openstream.domain.model.forDuration
+import com.ivor.openstream.domain.model.SkipSegment
+import com.ivor.openstream.domain.model.SkipType
+import com.ivor.openstream.domain.model.combineSkipSegments
+import com.ivor.openstream.domain.model.activeAt
 import com.ivor.openstream.data.settings.PipAction
 import com.ivor.openstream.presentation.player.components.CastDeviceSheet
 import com.ivor.openstream.presentation.player.components.CastPlaybackView
@@ -190,7 +194,6 @@ fun PlayerScreen(
     val sleepTimer by viewModel.sleepTimer.collectAsState()
     val appSettings by viewModel.appSettings.collectAsState()
     val preferredSubtitleLanguage by viewModel.preferredSubtitleLanguage.collectAsState()
-    val skipSegments by viewModel.skipSegments.collectAsState()
     val castStatus by viewModel.castStatus.collectAsState()
     val castError by viewModel.castError.collectAsState()
     val castLoading by viewModel.castLoading.collectAsState()
@@ -273,7 +276,18 @@ fun PlayerScreen(
     // Hold playback until the saved position and source format are known.
     val videoUrl = (localVideoUrl ?: activeServer?.url)
         ?.takeIf { startPositionMs != null && !inspectingSource }
-    var showUpNext by remember(tmdbId, season, episode) { mutableStateOf(false) }
+    var showUpNext by remember(tmdbId, season, episode, videoUrl) { mutableStateOf(false) }
+    var timedCreditsActive by remember(tmdbId, season, episode, videoUrl) { mutableStateOf(false) }
+    var measuredDuration by remember(tmdbId, season, episode, videoUrl) { mutableStateOf(0L) }
+    var catalogSegments by remember(tmdbId, season, episode, videoUrl, measuredDuration) { mutableStateOf<List<SkipSegment>>(emptyList()) }
+    val skipSegments = remember(activeServer?.skipSegments, catalogSegments, measuredDuration) {
+        combineSkipSegments(activeServer?.skipSegments.orEmpty(), catalogSegments, measuredDuration)
+    }
+    LaunchedEffect(tmdbId, season, episode, videoUrl, measuredDuration, mediaDetails?.id, isCasting) {
+        val details = mediaDetails ?: return@LaunchedEffect
+        if (videoUrl == null || measuredDuration <= 0L || details.id != tmdbId || isCasting || localMediaId != null) return@LaunchedEffect
+        catalogSegments = viewModel.loadSkipSegments(details, mediaType, season, episode, measuredDuration)
+    }
     var upNextDismissed by remember(tmdbId, season, episode) { mutableStateOf(false) }
 
     LaunchedEffect(videoUrl) {
@@ -315,11 +329,9 @@ fun PlayerScreen(
                 PipAction.FORWARD -> player.seekTo(position + stepMs)
                 PipAction.NEXT_EPISODE -> nextEpisode?.let { onEpisodeClick(it.season, it.episode) }
                 PipAction.SKIP_INTRO -> {
-                    // The segment playing now (AniSkip), else the same jump as the manual skip.
-                    val segments = activeServer?.skipSegments?.takeIf { it.isNotEmpty() } ?: skipSegments
-                    val segment = segments.forDuration(player.duration.coerceAtLeast(0L))
-                        .firstOrNull { position >= it.startMs && position < it.endMs - 1_000 }
-                    player.seekTo(segment?.endMs ?: (position + MANUAL_SKIP_MS))
+                    skipSegments.forDuration(player.duration.coerceAtLeast(0L))
+                        .activeAt(position)?.takeIf { it.type == SkipType.INTRO || it.type == SkipType.RECAP }
+                        ?.let { player.seekTo(it.endMs) }
                 }
             }
         }
@@ -710,14 +722,16 @@ fun PlayerScreen(
                             onPositionChanged = { resumePositionMs = it },
                             onProgressChanged = { positionMs, durationMs ->
                                 viewModel.recordVisiblePlayback(currentUrl, positionMs, durationMs)
+                                if (durationMs > 0L && positionMs < durationMs - 1_000L) showUpNext = false
                             },
-                            onCreditsDetected = {
-                                // On TV, start the five-second overlay while timed credits roll,
-                                // not only on the final black frame. No guessed credit timestamps.
-                                if (tvControls && nextEpisode != null && appSettings.autoPlayNext && !upNextDismissed) {
-                                    showUpNext = true
+                            onTimelineDuration = { duration ->
+                                if (duration > 0L && (measuredDuration == 0L || kotlin.math.abs(measuredDuration - duration) > 1_000L)) {
+                                    measuredDuration = duration
                                 }
                             },
+                            onTimedCreditsChanged = { active -> timedCreditsActive = active },
+                            autoNextAtCredits = nextEpisode != null && appSettings.autoPlayNext &&
+                                !upNextDismissed && sleepTimer == null,
                             onPlaybackEnded = {
                                 // Always consumed, so a sleep-timer stop never leaks into the next ending.
                                 val stoppedBySleepTimer = viewModel.consumeEndedBySleepTimer()
@@ -731,7 +745,7 @@ fun PlayerScreen(
                             preferredSubtitleLanguage = preferredSubtitleLanguage,
                             onSubtitleLanguageChosen = viewModel::setPreferredSubtitleLanguage,
                             // Times from the source itself beat AniSkip's crowd-sourced ones.
-                            skipSegments = activeServer?.skipSegments?.takeIf { it.isNotEmpty() } ?: skipSegments,
+                            skipSegments = skipSegments,
                             showSkipButton = appSettings.showSkipButton,
                             episodes = if (mediaType == "movie") emptyList() else seasonEpisodes,
                             currentEpisodeNumber = episode,
@@ -975,7 +989,9 @@ fun PlayerScreen(
                 }
             }
             val target = nextEpisode
-            if (showUpNext && target != null && !isInPictureInPicture) {
+            val creditsOffer = timedCreditsActive && !isCasting && appSettings.autoPlayNext &&
+                !upNextDismissed && sleepTimer == null
+            if ((showUpNext || creditsOffer) && target != null && !isInPictureInPicture) {
                 UpNextOverlay(
                     target = target,
                     onPlayNow = {
@@ -986,7 +1002,7 @@ fun PlayerScreen(
                         upNextDismissed = true
                         showUpNext = false
                     },
-                    autoAdvance = true,
+                    autoAdvance = showUpNext || (creditsOffer && isVideoPlaying),
                     tvControls = tvControls,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)

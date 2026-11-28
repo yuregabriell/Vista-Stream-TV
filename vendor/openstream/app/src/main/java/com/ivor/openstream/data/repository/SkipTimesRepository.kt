@@ -1,171 +1,149 @@
 package com.ivor.openstream.data.repository
 
 import android.util.Log
+import com.ivor.openstream.data.remote.TmdbApi
 import com.ivor.openstream.data.streaming.BROWSER_USER_AGENT
 import com.ivor.openstream.data.streaming.anime.AnimeEpisodeMapper
 import com.ivor.openstream.domain.model.MediaIdentity
 import com.ivor.openstream.domain.model.SkipSegment
 import com.ivor.openstream.domain.model.SkipType
+import com.ivor.openstream.domain.model.forDuration
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
-import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
 
-/**
- * Intro, recap and credits times for anime from AniSkip, a community database keyed by MyAnimeList
- * id and the episode number within that MAL entry.
- *
- * TMDB doesn't carry MAL ids, and TMDB seasons often don't line up with MAL entries (split cours,
- * arc-based seasons, absolute numbering). So the lookup goes through [AnimeEpisodeMapper] first,
- * the same TMDB -> AniList mapping the anime sources use (ani.zip + AniList), which also gives the
- * episode number inside the entry. Only titles it can't map fall back to AniList's title search,
- * matched on format and the year the season started airing.
- *
- * All of these are keyless public APIs whose behaviour isn't formally documented or guaranteed:
- * api.ani.zip, AniList GraphQL (graphql.anilist.co, about 90 requests a minute) and AniSkip v2
- * (api.aniskip.com). Any failure just means no skip button.
- */
+/** Public, read-only metadata; only media IDs and duration are sent, never source URLs. */
 @Singleton
 class SkipTimesRepository @Inject constructor(
     @Named("StreamingClient") private val client: OkHttpClient,
     private val json: Json,
-    private val episodeMapper: AnimeEpisodeMapper
+    private val episodeMapper: AnimeEpisodeMapper,
+    private val tmdbApi: TmdbApi
 ) {
-    private val malIds = ConcurrentHashMap<String, Int>()
-
-    /**
-     * @param identity the TMDB title, season and episode being played.
-     * @param seasonYear the year the TMDB season started airing, for the title-search fallback.
-     */
-    suspend fun segmentsFor(identity: MediaIdentity, seasonYear: Int?): List<SkipSegment> =
-        withContext(Dispatchers.IO) {
-            val isMovie = identity.tmdbType == "movie"
-            val mapped = runCatching { episodeMapper.map(identity) }
-                .onFailure { Log.w(TAG, "Episode mapping failed for ${identity.title}: ${it.message}") }
-                .getOrNull()
-            val fromMapping = mapped?.malId?.let { malId ->
-                runCatching { skipTimes(malId, if (isMovie) 1 else mapped.episode) }
-                    .onFailure { Log.w(TAG, "AniSkip failed for MAL $malId: ${it.message}") }
-                    .getOrNull()
-            }
-            if (!fromMapping.isNullOrEmpty()) return@withContext fromMapping
-            // Mapped to a MAL entry that simply has no times: a title search would only guess worse.
-            if (mapped?.malId != null && fromMapping != null) return@withContext emptyList()
-
-            runCatching {
-                val malId = malIdFor(identity.title, isMovie, seasonYear) ?: return@runCatching emptyList()
-                skipTimes(malId, if (isMovie) 1 else identity.episode)
-            }.onFailure { Log.w(TAG, "No skip times for ${identity.title}: ${it.message}") }
-                .getOrDefault(emptyList())
-        }
-
-    private fun malIdFor(title: String, isMovie: Boolean, seasonYear: Int?): Int? {
-        val key = "$title|$isMovie|$seasonYear"
-        malIds[key]?.let { return it }
-
-        val body = buildJsonObject {
-            put("query", ANILIST_QUERY)
-            putJsonObject("variables") { put("search", title) }
-        }.toString()
-        val request = Request.Builder()
-            .url("https://graphql.anilist.co")
-            .post(body.toRequestBody("application/json".toMediaType()))
-            .header("Accept", "application/json")
-            .header("User-Agent", BROWSER_USER_AGENT)
-            .build()
-        val text = client.newCall(request).execute().use { if (it.isSuccessful) it.body?.string() else null } ?: return null
-        val media = json.decodeFromString(AniListResponse.serializer(), text).data?.page?.media.orEmpty()
-            .filter { it.idMal != null }
-
-        // Full series first: ONA shorts and specials often rank above the show itself
-        // ("Sousou no Frieren: ●● no Mahou" comes before "Sousou no Frieren").
-        val formatGroups = if (isMovie) listOf(setOf("MOVIE")) else listOf(setOf("TV"), setOf("TV_SHORT", "ONA"))
-        val candidates = formatGroups.asSequence()
-            .map { formats -> media.filter { it.format in formats } }
-            .firstOrNull { group -> group.isNotEmpty() && (seasonYear == null || group.any { it.startDate?.year == seasonYear }) }
-            ?: formatGroups.asSequence().map { formats -> media.filter { it.format in formats } }.firstOrNull { it.isNotEmpty() }
-            ?: return null
-        // Later seasons are separate AniList entries; the one that started the year the TMDB season did wins.
-        val chosen = seasonYear?.let { year -> candidates.firstOrNull { it.startDate?.year == year } }
-            ?: candidates.firstOrNull()
-            ?: return null
-        return chosen.idMal?.also { malIds[key] = it }
+    private data class Cached(val time: Long, val segments: List<SkipSegment>)
+    private val cache = object : LinkedHashMap<String, Cached>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Cached>?): Boolean = size > 128
     }
 
-    private fun skipTimes(malId: Int, episode: Int): List<SkipSegment> {
-        val url = "https://api.aniskip.com/v2/skip-times/$malId/$episode" +
-            "?types=op&types=ed&types=recap&types=mixed-op&types=mixed-ed&episodeLength=0"
-        val request = Request.Builder().url(url).header("User-Agent", BROWSER_USER_AGENT).build()
-        val text = client.newCall(request).execute().use { response ->
-            when {
-                response.isSuccessful -> response.body?.string()
-                // AniSkip answers 404 when an episode has no submissions.
-                response.code == 404 -> return emptyList()
-                else -> throw java.io.IOException("AniSkip returned HTTP ${response.code}")
+    suspend fun segmentsFor(identity: MediaIdentity, durationMs: Long, anime: Boolean): List<SkipSegment> =
+        withContext(Dispatchers.IO) {
+            if (durationMs <= 0 || identity.tmdbId <= 0) return@withContext emptyList()
+            val key = identity.cacheKey + ":" + durationMs / 1_000
+            synchronized(cache) { cache[key] }?.takeIf {
+                System.currentTimeMillis() - it.time < if (it.segments.isEmpty()) 300_000L else 86_400_000L
+            }?.let { return@withContext it.segments.forDuration(durationMs) }
+
+            // Anime numbering is resolved by canonical mapping; never guess a different season by title.
+            val animeTimes = if (anime) safe("AniSkip") {
+                val mapped = episodeMapper.map(identity)
+                val malId = mapped?.malId ?: return@safe emptyList()
+                aniSkip(malId, if (identity.tmdbType == "movie") 1 else mapped.episode, durationMs)
+            } else emptyList()
+            val otherTimes = safe("SkipDB") {
+                val imdb = identity.imdbId ?: tmdbApi.getExternalIds(identity.tmdbType, identity.tmdbId).imdbId
+                if (imdb == null || !imdb.matches(Regex("tt[0-9]+"))) return@safe emptyList()
+                skipDb(imdb, identity, durationMs)
             }
-        } ?: return emptyList()
-        val response = json.decodeFromString(AniSkipResponse.serializer(), text)
+            val result = (animeTimes + otherTimes.filter { item -> animeTimes.none { it.type == item.type } })
+                .forDuration(durationMs)
+            synchronized(cache) { cache[key] = Cached(System.currentTimeMillis(), result) }
+            result
+        }
+
+    private suspend fun safe(provider: String, block: suspend () -> List<SkipSegment>): List<SkipSegment> =
+        try { block() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (e: Exception) {
+            Log.w("SkipTimes", "$provider unavailable: ${e.javaClass.simpleName}")
+            emptyList()
+        }
+
+    private fun fetch(url: okhttp3.HttpUrl): String? {
+        val request = Request.Builder().url(url).header("User-Agent", BROWSER_USER_AGENT)
+            .header("Accept", "application/json").build()
+        // No segment service should hold up playback or spend the TV decoder's memory budget.
+        return client.newBuilder().callTimeout(6, java.util.concurrent.TimeUnit.SECONDS).build()
+            .newCall(request).execute().use { if (it.isSuccessful) it.body?.string()?.take(128_000) else null }
+    }
+
+    private fun aniSkip(malId: Int, episode: Int, durationMs: Long): List<SkipSegment> {
+        val url = "https://api.aniskip.com/v2/skip-times/$malId/$episode".toHttpUrl().newBuilder()
+            .addQueryParameter("types[]", "op")
+            .addQueryParameter("types[]", "ed")
+            .addQueryParameter("types[]", "recap")
+            .addQueryParameter("episodeLength", (durationMs / 1000.0).toString()).build()
+        val body = fetch(url) ?: return emptyList()
+        val response = json.decodeFromString(AniSkipResponse.serializer(), body)
         if (!response.found) return emptyList()
         return response.results.mapNotNull { result ->
             val type = when (result.skipType) {
-                "op", "mixed-op" -> SkipType.INTRO
+                "op" -> SkipType.INTRO
                 "recap" -> SkipType.RECAP
-                "ed", "mixed-ed" -> SkipType.CREDITS
+                "ed" -> SkipType.CREDITS
+                // Mixed OP/ED may contain actual story.
                 else -> return@mapNotNull null
             }
             val interval = result.interval ?: return@mapNotNull null
-            SkipSegment(
-                type = type,
-                startMs = (interval.startTime * 1000).toLong(),
-                endMs = (interval.endTime * 1000).toLong(),
-                episodeLengthMs = (result.episodeLength * 1000).toLong()
-            ).takeIf { it.endMs > it.startMs }
-        }.sortedBy { it.startMs }
+            if (!interval.startTime.isFinite() || !interval.endTime.isFinite() || !result.episodeLength.isFinite()) return@mapNotNull null
+            val length = (result.episodeLength * 1000).toLong()
+            if (length <= 0 || kotlin.math.abs(length - durationMs) > 2_000) return@mapNotNull null
+            SkipSegment(type, (interval.startTime * 1000).toLong(), (interval.endTime * 1000).toLong(),
+                length, autoNextSafe = type == SkipType.CREDITS)
+        }.forDuration(durationMs)
     }
 
-    private companion object {
-        const val TAG = "SkipTimes"
-        const val ANILIST_QUERY =
-            "query (\$search: String) { Page(perPage: 10) { media(search: \$search, type: ANIME) " +
-                "{ idMal format startDate { year } } } }"
+    private fun skipDb(imdb: String, identity: MediaIdentity, durationMs: Long): List<SkipSegment> {
+        val builder = "https://api.skipdb.tv/api/segments".toHttpUrl().newBuilder()
+            .addQueryParameter("imdb_id", imdb)
+            .addQueryParameter("duration", (durationMs / 1000.0).toString())
+            .addQueryParameter("adjust", "conservative")
+        if (identity.tmdbType != "movie") {
+            builder.addQueryParameter("season", identity.season.toString())
+            builder.addQueryParameter("episode", identity.episode.toString())
+        }
+        val body = fetch(builder.build()) ?: return emptyList()
+        val response = json.decodeFromString(SkipDbResponse.serializer(), body)
+        return parseSkipDbSegments(response, durationMs)
     }
 }
 
 @Serializable
-private data class AniListResponse(val data: AniListData? = null)
-
+internal data class SkipDbResponse(val segments: Map<String, SkipDbWindow?> = emptyMap())
 @Serializable
-private data class AniListData(@kotlinx.serialization.SerialName("Page") val page: AniListPage? = null)
+internal data class SkipDbWindow(
+    val start_ms: Long = 0, val end_ms: Long? = null,
+    val match: String = "", val confidence: Double = 0.0
+)
 
-@Serializable
-private data class AniListPage(val media: List<AniListMedia> = emptyList())
-
-@Serializable
-private data class AniListMedia(val idMal: Int? = null, val format: String? = null, val startDate: AniListDate? = null)
-
-@Serializable
-private data class AniListDate(val year: Int? = null)
+internal fun parseSkipDbSegments(response: SkipDbResponse, durationMs: Long): List<SkipSegment> =
+    response.segments.mapNotNull { (name, window) ->
+        val value = window ?: return@mapNotNull null
+        val type = when (name) {
+            "intro" -> SkipType.INTRO
+            "recap" -> SkipType.RECAP
+            "outro" -> SkipType.CREDITS
+            "preview" -> SkipType.PREVIEW
+            else -> return@mapNotNull null
+        }
+        // The server estimates shifted timestamps. Do not offer uncertain cuts as exact.
+        if (value.match != "exact" || value.confidence < 0.65) return@mapNotNull null
+        val end = value.end_ms ?: return@mapNotNull null
+        SkipSegment(type, value.start_ms, end, durationMs, autoNextSafe = type == SkipType.CREDITS)
+    }.forDuration(durationMs)
 
 @Serializable
 private data class AniSkipResponse(val found: Boolean = false, val results: List<AniSkipResult> = emptyList())
-
 @Serializable
 private data class AniSkipResult(
-    val skipType: String? = null,
-    val interval: AniSkipInterval? = null,
-    val episodeLength: Double = 0.0
+    val skipType: String? = null, val interval: AniSkipInterval? = null, val episodeLength: Double = 0.0
 )
-
 @Serializable
 private data class AniSkipInterval(val startTime: Double = 0.0, val endTime: Double = 0.0)
