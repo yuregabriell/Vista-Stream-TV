@@ -560,8 +560,8 @@ private fun settingRows(
             val context = LocalContext.current
             listOf(SettingRow.Action(
                 key = "vista-id-cloud",
-                title = "Vista ID · Conta",
-                subtitle = "Gerir conta Vista ID obrigatória, sessões e sincronização.",
+                title = "Conta VistaStream",
+                subtitle = "E-mail, sessões e sincronização.",
                 onClick = { context.startActivity(Intent(context, com.ivor.openstream.presentation.settings.VistaIdAccountActivity::class.java)) }
             ))
         }

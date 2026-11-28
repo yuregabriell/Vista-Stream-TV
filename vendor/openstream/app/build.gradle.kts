@@ -156,7 +156,8 @@ dependencies {
     implementation(libs.retrofit)
     implementation(libs.retrofit.converter.kotlinx.serialization)
     implementation(libs.okhttp)
-    implementation("com.google.zxing:core:3.5.3") // Local QR generation for Vista ID pairing
+    implementation("com.google.zxing:core:3.5.3") // Local QR generation
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0") // Phone QR scanner
     implementation("org.jsoup:jsoup:1.18.3")
     // Debug-only: verbose HTTP logging. Release uses a no-op (see
     // src/debug/.../LoggingInterceptorFactory.kt vs src/release/...).

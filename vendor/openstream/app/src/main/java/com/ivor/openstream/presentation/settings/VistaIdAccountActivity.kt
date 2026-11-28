@@ -21,6 +21,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.ivor.openstream.presentation.tv.TvDetect
+import com.ivor.openstream.data.repository.ProfileRepository
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.google.zxing.common.BitMatrix
@@ -41,6 +45,7 @@ import org.json.JSONObject
 class VistaIdAccountActivity : ComponentActivity() {
     @Inject lateinit var database: AppDatabase
     @Inject lateinit var settingsStore: AppSettingsStore
+    @Inject lateinit var profiles: ProfileRepository
     private val cloud by lazy { VistaCloudAuth(this) }
     private val handler = Handler(Looper.getMainLooper())
     private val bg = Color.rgb(9, 14, 28)
@@ -54,6 +59,21 @@ class VistaIdAccountActivity : ComponentActivity() {
     private var qrStatus: TextView? = null
     private var qrImage: ImageView? = null
     private var lastUsername: String? = null
+    private val scanner = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        if (TvDetect.isTv(this) || !cloud.hasSession()) return@registerForActivityResult
+        runAsync({ cloud.pairingDetails(raw) }) { pair ->
+            AlertDialog.Builder(this).setTitle("Autorizar outro dispositivo?")
+                .setMessage("Confirma se este código é o mesmo que aparece no dispositivo: " + pair.code +
+                    "\nSó autoriza se foste tu a iniciar a ligação.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Autorizar") { _, _ ->
+                    runAsync({ cloud.approvePairing(pair) }) {
+                        Toast.makeText(this, "Dispositivo autorizado.", Toast.LENGTH_LONG).show()
+                    }
+                }.show()
+        }
+    }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
     private fun shape(color: Int, radius: Int) = GradientDrawable().apply {
@@ -117,82 +137,123 @@ class VistaIdAccountActivity : ComponentActivity() {
         }
         outside.addView(content)
         scroll.addView(outside); setContentView(scroll)
-        content.addView(text("VISTA ID", 12f, accent, true)); gap(content, 5)
-        content.addView(text("A tua conta Vista", 29f, Color.WHITE, true)); gap(content, 8)
+        content.addView(text("VISTASTREAM", 12f, accent, true)); gap(content, 5)
+        content.addView(text("A tua conta VistaStream", 29f, Color.WHITE, true)); gap(content, 8)
         content.addView(text("Sincronização de conta, sem transferir filmes ou cache para a nuvem.", 14f, muted))
         gap(content, 23)
         if (cloud.hasSession()) account(content) else signIn(content)
         gap(content, 18)
         button(content, "Voltar ao VistaStream", false) { finish() }
     }
+    private fun signedIn() {
+        val id = cloud.localUserId() ?: return
+        runAsync({
+            runBlocking {
+                profiles.activateAccount(id, false)
+                runCatching { VistaCloudSync(applicationContext, database, settingsStore, cloud).sync() }
+            }
+            true
+        }) { finish() }
+    }
+
     private fun signIn(content: LinearLayout) {
-        val password = card(content)
-        password.addView(text("Entrar com palavra-passe", 20f, Color.WHITE, true))
-        gap(password, 6)
-        password.addView(text("Usa e-mail ou @utilizador e palavra-passe do Vista ID.", 13f, muted))
-        gap(password, 14)
-        val identifier = field(password, "E-mail ou nome de utilizador", false)
-        gap(password, 10)
-        val credential = field(password, "Palavra-passe", true)
-        gap(password, 13)
-        button(password, "Entrar", true) {
-            runAsync({ cloud.signInPassword(identifier.text.toString(), credential.text.toString()); runCatching { cloud.markVistaStreamConnected() }; cloud.profile() }) {
-                lastUsername = it.username; draw()
+        val emailCard = card(content)
+        emailCard.addView(text("Entrar com e-mail", 20f, Color.WHITE, true))
+        emailCard.addView(text("Recebe um código de utilização única. Se ainda não tens conta, será criada após confirmação.", 13f, muted))
+        gap(emailCard, 14)
+        val email = field(emailCard, "O teu e-mail", false).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+        }
+        gap(emailCard, 10)
+        val code = field(emailCard, "Código recebido por e-mail", false).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        gap(emailCard, 10)
+        button(emailCard, "Enviar código", true) {
+            runAsync({ cloud.requestEmailCode(email.text.toString()) }) {
+                Toast.makeText(this, "Consulta a caixa de entrada e o spam.", Toast.LENGTH_LONG).show()
             }
         }
-        gap(content, 14)
-        val code = card(content)
-        code.addView(text("Entrar com código temporário", 19f, Color.WHITE, true))
-        gap(code, 6)
-        code.addView(text("Abre o Vista ID no telemóvel e vê o código que muda a cada 30 segundos.", 13f, muted))
-        gap(code, 14)
-        val username = field(code, "Nome de utilizador Vista ID", false)
-        gap(code, 10)
-        val temporaryCode = field(code, "Código de 8 caracteres", false)
-        gap(code, 12)
-        button(code, "Entrar com código", true) {
-            runAsync({ cloud.signInCode(username.text.toString(), temporaryCode.text.toString()); runCatching { cloud.markVistaStreamConnected() }; cloud.profile() }) {
-                lastUsername = it.username; draw()
-            }
+        gap(emailCard, 8)
+        button(emailCard, "Confirmar e entrar", true) {
+            runAsync({ cloud.signInEmail(email.text.toString(), code.text.toString()) }) { signedIn() }
         }
         gap(content, 14)
         val qr = card(content)
         qr.addView(text("Entrar com QR Code", 19f, Color.WHITE, true))
-        gap(qr, 6)
-        qr.addView(text("No Vista ID: Ler QR Code → confirmar o código que aparece na TV.", 13f, muted))
+        qr.addView(text("No VistaStream do telemóvel já ligado: Configurações → Conta → Ler QR Code.", 13f, muted))
         gap(qr, 14)
-        qrImage = ImageView(this).apply { contentDescription = "QR Code temporário do Vista ID"; visibility = View.GONE }
+        qrImage = ImageView(this).apply { contentDescription = "QR Code temporário do VistaStream"; visibility = View.GONE }
         qr.addView(qrImage, LinearLayout.LayoutParams(dp(255), dp(255)).apply { gravity = Gravity.CENTER_HORIZONTAL })
         gap(qr, 10)
         qrStatus = text("O código QR expira em 2 minutos.", 14f, muted)
         qr.addView(qrStatus)
         gap(qr, 11)
-        button(qr, "Gerar QR Code para ligar o VS", true) { startPairing() }
+        button(qr, "Gerar QR Code", true) { startPairing() }
         gap(qr, 9)
         button(qr, "Cancelar QR", false) {
             pairing = null; polling = false
             qrImage?.visibility = View.GONE
             qrStatus?.text = "Ligação cancelada neste dispositivo."
         }
-        gap(content, 14)
-        val install = card(content)
-        install.addView(text("Ainda não tens conta Vista ID?", 16f, Color.WHITE, true))
-        gap(install, 7)
-        install.addView(text("Cria a tua conta no Vista ID antes de entrares no VistaStream.", 13f, muted))
-        gap(install, 12)
-        button(install, "Baixar Vista ID", false) {
-            runCatching {
-                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(
-                    "https://github.com/yuregabriell/VistaID/releases/tag/v0.3.0-supabase-preview"
-                )))
-            }.onFailure { Toast.makeText(this, "Não foi possível abrir o navegador.", Toast.LENGTH_LONG).show() }
-        }
     }
+
+    private fun linkEmail() {
+        val fields = col().apply { setPadding(dp(20), dp(10), dp(20), 0) }
+        val newEmail = field(fields, "Novo e-mail (nunca utilizado)", false).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+        }
+        gap(fields, 8)
+        fields.addView(text("Se o e-mail atual também receber uma confirmação, confirma esse código primeiro. Os teus dados ficam na mesma conta.", 13f, muted))
+        val dialog = AlertDialog.Builder(this).setTitle("Vincular e-mail")
+            .setView(fields).setNegativeButton("Cancelar", null)
+            .setPositiveButton("Enviar confirmação", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val target = newEmail.text.toString()
+                runAsync({ val old = cloud.currentEmail(); cloud.requestLinkEmail(target); old }) { old ->
+                    dialog.dismiss()
+                    confirmEmailChange(old, target)
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun confirmEmailChange(old: String, target: String) {
+        val fields = col().apply { setPadding(dp(20), dp(10), dp(20), 0) }
+        val oldCode = field(fields, "Código do e-mail atual (se enviado)", false).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        gap(fields, 8)
+        val newCode = field(fields, "Código do novo e-mail", false).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        val dialog = AlertDialog.Builder(this).setTitle("Confirmar vinculação")
+            .setView(fields).setNegativeButton("Cancelar", null).setPositiveButton("Confirmar", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val first = oldCode.text.toString()
+                val second = newCode.text.toString()
+                runAsync({
+                    if (first.isNotBlank()) cloud.confirmLinkedEmail(old, first)
+                    cloud.confirmLinkedEmail(target, second)
+                }) { complete ->
+                    if (complete) {
+                        dialog.dismiss()
+                        draw()
+                        Toast.makeText(this, "E-mail vinculado à mesma conta.", Toast.LENGTH_LONG).show()
+                    } else {
+                        oldCode.text.clear()
+                        Toast.makeText(this, "Ainda falta confirmar um dos e-mails.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
     private fun account(content: LinearLayout) {
         val card = card(content)
-        card.addView(text("SESSÃO VISTA CLOUD", 12f, accent, true))
+        card.addView(text("CONTA VISTASTREAM", 12f, accent, true))
         gap(card, 11)
-        card.addView(text(lastUsername?.let { "@" + it } ?: "Conta Vista ligada", 22f, Color.WHITE, true))
+        card.addView(text(lastUsername ?: "Conta VistaStream ligada", 22f, Color.WHITE, true))
         gap(card, 8)
         val info = text("A validar perfil...", 13f, muted)
         card.addView(info)
@@ -202,11 +263,21 @@ class VistaIdAccountActivity : ComponentActivity() {
             Pair(identity, data)
         }) { (identity, data) ->
             lastUsername = identity.username
-            info.text = "@" + identity.username + " · " +
+            info.text = identity.email + " · " +
                 data.optJSONArray("favorites").let { it?.length() ?: 0 } + " favoritos · " +
                 data.optJSONObject("progress").let { it?.length() ?: 0 } + " títulos na nuvem"
         }
         gap(card, 14)
+        button(card, "Vincular e-mail", true) { linkEmail() }
+        if (!TvDetect.isTv(this)) {
+            gap(card, 10)
+            button(card, "Ler QR Code", true) {
+                scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    .setPrompt("Aponta para o QR Code do VistaStream").setBeepEnabled(false)
+                    .setOrientationLocked(false))
+            }
+        }
+        gap(card, 10)
         button(card, "Sincronizar favoritos e progresso agora", true) {
             AlertDialog.Builder(this)
                 .setTitle("Sincronizar este perfil?")
@@ -236,7 +307,11 @@ class VistaIdAccountActivity : ComponentActivity() {
         }
         gap(card, 10)
         button(card, "Terminar sessão neste dispositivo", false) {
-            runAsync({ cloud.logout(); true }) { lastUsername = null; draw() }
+            runAsync({
+                runBlocking { runCatching { VistaCloudSync(applicationContext, database, settingsStore, cloud).sync() } }
+                cloud.logout()
+                true
+            }) { lastUsername = null; finish() }
         }
     }
 
@@ -273,8 +348,7 @@ class VistaIdAccountActivity : ComponentActivity() {
                         else {
                             polling = false; pairing = null
                             lastUsername = result.username
-                            draw()
-                            Toast.makeText(this, "VistaStream ligado ao Vista ID", Toast.LENGTH_LONG).show()
+                            signedIn()
                         }
                     }
                 } catch (ex: Exception) {
@@ -302,7 +376,7 @@ class VistaIdAccountActivity : ComponentActivity() {
                 runOnUiThread {
                     working = false
                     if (active && !isFinishing) {
-                        AlertDialog.Builder(this).setTitle("Vista ID")
+                        AlertDialog.Builder(this).setTitle("VistaStream")
                             .setMessage(e.message ?: "Falha na ligação. Tenta novamente.")
                             .setPositiveButton("OK", null).show()
                     }

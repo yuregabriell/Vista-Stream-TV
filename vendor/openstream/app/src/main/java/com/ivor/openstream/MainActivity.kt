@@ -30,6 +30,14 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import com.ivor.openstream.data.auth.VistaCloudSync
+import com.ivor.openstream.data.local.AppDatabase
+import com.ivor.openstream.data.repository.ProfileRepository
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -63,6 +71,11 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var playbackSession: PlaybackSession
 
+    @Inject lateinit var accountDatabase: AppDatabase
+    @Inject lateinit var accountProfiles: ProfileRepository
+    private var accountReady by mutableStateOf(false)
+    private var legacyAccountAtLaunch: String? = null
+
     private var shortcutRequest by mutableStateOf<ShortcutRequest?>(null)
     private var deepLinkRequest by mutableStateOf<DeepLinkRequest?>(null)
     private var vistaSignedIn by mutableStateOf(false)
@@ -79,6 +92,7 @@ class MainActivity : ComponentActivity() {
         VistaCloudAuth(this).let { account ->
             vistaSignedIn = account.hasSession()
             vistaLocalUserId = account.localUserId()
+            legacyAccountAtLaunch = vistaLocalUserId
         }
 
         // Mirror the saved theme into AppCompat's night mode so the cold-start window
@@ -132,6 +146,31 @@ class MainActivity : ComponentActivity() {
             val windowSizeClass = calculateWindowSizeClass(this)
             val settings by appSettings.settings.collectAsState()
             val deviceKind = rememberDeviceKind()
+            LaunchedEffect(vistaLocalUserId, vistaSignedIn) {
+                accountReady = false
+                val id = vistaLocalUserId
+                if (vistaSignedIn && id != null) {
+                    accountProfiles.activateAccount(id, id == legacyAccountAtLaunch)
+                    accountReady = true
+                }
+            }
+            LaunchedEffect(vistaLocalUserId, accountReady, profileSelectedOnLaunch) {
+                if (!accountReady || !profileSelectedOnLaunch) return@LaunchedEffect
+                val id = vistaLocalUserId ?: return@LaunchedEffect
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    val cloud = VistaCloudAuth(this@MainActivity)
+                    while (cloud.localUserId() == id) {
+                        try {
+                            VistaCloudSync(applicationContext, accountDatabase, appSettings, cloud).sync()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Local library remains available offline; retry on next interval.
+                        }
+                        delay(60_000)
+                    }
+                }
+            }
             // The phone/tablet distinction remains available for future responsive features.
             val tvMode = deviceKind == DeviceKind.TV
             val amoled = settings.amoledBlack
@@ -153,22 +192,11 @@ class MainActivity : ComponentActivity() {
                             VistaSignInGate(
                                 onLogin = {
                                     startActivity(Intent(this@MainActivity, VistaIdAccountActivity::class.java))
-                                },
-                                onGetVistaId = {
-                                    val page = Uri.parse(
-                                        "https://github.com/yuregabriell/VistaID/releases/tag/v0.3.0-supabase-preview"
-                                    )
-                                    runCatching {
-                                        startActivity(Intent(Intent.ACTION_VIEW, page))
-                                    }.onFailure {
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "Abre github.com/yuregabriell/VistaID/releases no navegador",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    }
                                 }
                             )
+                        } else if (!accountReady) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                modifier = Modifier.align(androidx.compose.ui.Alignment.Center))
                         } else if (!profileSelectedOnLaunch) {
                             BackHandler(enabled = accessPage != "profiles") {
                                 accessPage = if (accessPage == "settings" || accessPage == "manage")
@@ -255,9 +283,10 @@ class MainActivity : ComponentActivity() {
         val updated = account.hasSession()
         val newId = account.localUserId()
         if (updated != vistaSignedIn || newId != vistaLocalUserId) {
-            // Different Vista ID accounts must never inherit an already-selected
+            // Different VistaStream accounts must never inherit an already-selected
             // local profile from a prior account/session.
             profileSelectedOnLaunch = false
+            accountReady = false
             accessPage = "profiles"
         }
         vistaSignedIn = updated

@@ -27,12 +27,13 @@ import javax.crypto.spec.GCMParameterSpec
 class VistaCloudAuth(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("vista_cloud_secure_auth_v1", Context.MODE_PRIVATE)
-    private val lock = Any()
+    private val lock = SESSION_LOCK
 
     companion object {
         const val URL = "https://hleekwlptmisfvamgext.supabase.co"
         const val PUBLISHABLE_KEY = "sb_publishable_7H5NVq8e6_6aNsgU8p7S-A_lBdiLspn"
         private const val ALIAS = "vista-stream-supabase-v1"
+        private val SESSION_LOCK = Any()
     }
 
     data class Pairing(
@@ -43,7 +44,8 @@ class VistaCloudAuth(context: Context) {
         val expiresAtMs: Long
     )
     data class PollResult(val pending: Boolean, val username: String? = null)
-    data class Identity(val username: String, val displayName: String)
+    data class Identity(val username: String, val displayName: String, val email: String = "")
+    data class PairDetails(val id: String, val code: String)
 
     private fun key(): SecretKey {
         val keystore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -95,7 +97,7 @@ class VistaCloudAuth(context: Context) {
         ?.optString("id")?.takeIf { it.isNotBlank() }
     fun logout() {
         // Revoke the current device session when network is available.
-        try { request("POST", "/auth/v1/logout", JSONObject(), bearer = token()) }
+        try { request("POST", "/auth/v1/logout?scope=local", JSONObject(), bearer = token()) }
         catch (_: Exception) { /* Local logout must still succeed offline. */ }
         synchronized(lock) { prefs.edit().clear().commit() }
     }
@@ -116,7 +118,7 @@ class VistaCloudAuth(context: Context) {
             }
             val status = connection.responseCode
             val data = (if (status >= 400) connection.errorStream else connection.inputStream)
-                ?.bufferedReader()?.use { it.readText().take(32_000) }.orEmpty()
+                ?.bufferedReader()?.use { it.readText().take(150_000) }.orEmpty()
             if (status !in 200..299) {
                 val info = runCatching { JSONObject(data) }.getOrNull()
                 val message = info?.optString("error_description")?.takeIf { it.isNotBlank() }
@@ -133,41 +135,81 @@ class VistaCloudAuth(context: Context) {
         JSONObject(request("POST", path, body, bearer))
 
     private fun action(name: String, body: JSONObject = JSONObject(), bearer: String? = null): JSONObject =
-        post("/functions/v1/vista-auth", body.put("action", name), bearer)
+        post("/functions/v1/vs-auth", body.put("action", name), bearer)
 
-    fun signInPassword(identifier: String, password: String) {
-        val clean = identifier.trim().lowercase(Locale.ROOT)
-        require(clean.isNotBlank() && password.isNotEmpty()) { "Indica o utilizador e a palavra-passe." }
-        val response = if ("@" in clean) {
-            post("/auth/v1/token?grant_type=password",
-                JSONObject().put("email", clean).put("password", password))
-        } else {
-            action("username_password",
-                JSONObject().put("username", clean).put("password", password))
+    private fun cleanEmail(value: String): String {
+        val email = value.trim().lowercase(Locale.ROOT)
+        require(email.length <= 254 && android.util.Patterns.EMAIL_ADDRESS.matcher(email).matches()) {
+            "Indica um e-mail válido."
         }
-        store(response)
+        return email
     }
 
-    /**
-     * A rotating code by itself is short lived and one-use. Only Supabase
-     * produces a signed session: never invent a local identity from username.
-     */
-    fun signInCode(username: String, code: String) {
-        val result = action("code_login", JSONObject()
-            .put("username", username.trim().lowercase(Locale.ROOT))
-            .put("code", code.trim().uppercase(Locale.ROOT)))
-        verifyTokenHash(result.getString("token_hash"))
+    /** Supabase sends a one-time code; a verified code is the only email login. */
+    fun requestEmailCode(value: String) {
+        val email = cleanEmail(value)
+        val handle = "vs_" + java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+        request("POST", "/auth/v1/otp", JSONObject()
+            .put("email", email).put("create_user", true)
+            .put("data", JSONObject().put("username", handle)))
     }
 
-    private fun verifyTokenHash(hash: String) {
+    fun signInEmail(value: String, code: String) {
+        require(code.trim().matches(Regex("[0-9]{6,8}"))) { "Indica o código recebido por e-mail." }
+        store(post("/auth/v1/verify", JSONObject()
+            .put("email", cleanEmail(value)).put("token", code.trim()).put("type", "email")))
+    }
+
+    fun currentEmail(): String = JSONObject(request("GET", "/auth/v1/user", bearer = token()))
+        .optString("email")
+
+    /** A new email belongs to this same UUID; GoTrue sends the confirmation(s). */
+    fun requestLinkEmail(value: String) {
+        val email = cleanEmail(value)
+        action("email_available", JSONObject().put("email", email), token())
+        request("PUT", "/auth/v1/user", JSONObject().put("email", email), token())
+    }
+
+    /** Secure email change may require two codes. Never replace session with another user's session. */
+    fun confirmLinkedEmail(value: String, code: String): Boolean {
+        val email = cleanEmail(value)
+        val owner = userId()
+        require(code.trim().matches(Regex("[0-9]{6,8}"))) { "Código inválido." }
+        val result = post("/auth/v1/verify", JSONObject().put("email", email)
+            .put("token", code.trim()).put("type", "email_change"), token())
+        if (result.has("access_token")) {
+            require(result.optJSONObject("user")?.optString("id") == owner) { "Conta diferente." }
+            store(result)
+        }
+        return currentEmail().equals(email, ignoreCase = true)
+    }
+
+    fun pairingDetails(raw: String): PairDetails {
+        val uri = android.net.Uri.parse(raw)
+        require(uri.scheme == "vistastream" && uri.host == "pair" &&
+            uri.path.isNullOrEmpty() && uri.queryParameterNames == setOf("request")) {
+            "QR Code não pertence ao VistaStream."
+        }
+        val id = uri.getQueryParameter("request") ?: error("QR inválido")
+        require(Regex("[0-9a-fA-F-]{36}").matches(id)) { "QR inválido." }
+        val data = action("pair_details", JSONObject().put("request_id", id), token())
+        return PairDetails(id, data.getString("verification_code"))
+    }
+
+    fun approvePairing(pair: PairDetails) {
+        action("pair_approve", JSONObject().put("request_id", pair.id)
+            .put("verification_code", pair.code), token())
+    }
+
+    private fun verifyTokenHash(hash: String, type: String = "email") {
         require(hash.length in 20..1024) { "Token de autenticação inválido" }
         val verified = post("/auth/v1/verify",
-            JSONObject().put("token_hash", hash).put("type", "email"))
+            JSONObject().put("token_hash", hash).put("type", type))
         store(verified)
     }
 
     fun token(): String = synchronized(lock) {
-        var session = load() ?: throw IllegalStateException("Inicia sessão no Vista ID.")
+        var session = load() ?: throw IllegalStateException("Inicia sessão no VistaStream.")
         if (session.optLong("expires_at") < System.currentTimeMillis() / 1000 + 90) {
             val updated = post("/auth/v1/token?grant_type=refresh_token",
                 JSONObject().put("refresh_token", session.getString("refresh_token")))
@@ -178,12 +220,9 @@ class VistaCloudAuth(context: Context) {
     }
 
     fun profile(): Identity {
-        val result = request("GET",
-            "/rest/v1/vid_profiles?select=username,display_name&limit=1", bearer = token())
-        val rows = org.json.JSONArray(result)
-        require(rows.length() == 1) { "Perfil Vista ID indisponível" }
-        val profile = rows.getJSONObject(0)
-        return Identity(profile.getString("username"), profile.optString("display_name"))
+        val user = JSONObject(request("GET", "/auth/v1/user", bearer = token()))
+        val email = user.optString("email")
+        return Identity(email, email.substringBefore("@"), email)
     }
 
     fun createPairing(): Pairing {
@@ -206,7 +245,7 @@ class VistaCloudAuth(context: Context) {
                 .put("poll_secret", pairing.pollSecret))
         if (result.optString("status") == "pending") return PollResult(true)
         require(result.optString("status") == "approved") { "Ligação não aprovada" }
-        verifyTokenHash(result.getString("token_hash"))
+        verifyTokenHash(result.getString("token_hash"), result.optString("type", "magiclink"))
         return PollResult(false, profile().username)
     }
 
@@ -219,7 +258,8 @@ class VistaCloudAuth(context: Context) {
         return rows.getJSONObject(0)
     }
     fun markVistaStreamConnected() {
-        action("vs_connected", bearer = token())
+        // The existing vs_user_data row is keyed to the same Auth UUID.
+        action("connected", bearer = token())
     }
 
     fun userId(): String {
