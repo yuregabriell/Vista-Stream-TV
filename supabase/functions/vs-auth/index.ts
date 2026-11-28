@@ -41,6 +41,19 @@ async function limited(req: Request, action: string, identity = "") {
   }
   return true;
 }
+const validEmail = (email: string) => email.length <= 254 &&
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && !email.endsWith(".invalid");
+const deviceSecret = (value: unknown): value is string => typeof value === "string" &&
+  /^[A-Za-z0-9_-]{43}$/.test(value);
+async function sessionFor(id: string) {
+  const result = await admin.auth.admin.getUserById(id);
+  const user = result.data.user;
+  if (result.error || !user?.email || !user.email_confirmed_at) return fail("Conta indisponível", 403);
+  const link = await admin.auth.admin.generateLink({ type: "magiclink", email: user.email });
+  if (link.error || link.data.user?.id !== id || !link.data.properties?.hashed_token)
+    return fail("Não foi possível entrar. Tenta novamente.", 503);
+  return response({ status: "signed_in", token_hash: link.data.properties.hashed_token, type: "magiclink" });
+}
 Deno.serve(async (req) => {
   if (req.method !== "POST") return fail("Método inválido", 405);
   let body: Record<string, unknown>;
@@ -95,11 +108,93 @@ Deno.serve(async (req) => {
       return response({ status: "approved", token_hash: link.data.properties.hashed_token, type: "magiclink" });
     }
 
+    if (action === "email_login" || action === "email_register" || action === "forget_device") {
+      if (!deviceSecret(body.device_secret)) return fail("Autoriza primeiro este dispositivo através do QR Code.", 403);
+      const digest = await hash(body.device_secret);
+      if (!(await limited(req, action, digest))) return fail("Demasiadas tentativas", 429);
+      if (action === "forget_device") {
+        const { error } = await admin.from("vs_trusted_devices").delete().eq("device_hash", digest);
+        if (error) throw error;
+        return response({ forgotten: true });
+      }
+      const { data: grants, error: grantError } = await admin.from("vs_trusted_devices")
+        .select("user_id").eq("device_hash", digest);
+      if (grantError) throw grantError;
+      if (!grants?.length) return fail("Autoriza primeiro este dispositivo através do QR Code.", 403);
+      const email = String(body.email ?? "").trim().toLowerCase();
+      if (!validEmail(email)) return fail("E-mail inválido");
+      const { data: alias, error: aliasError } = await admin.from("vs_login_aliases")
+        .select("user_id").eq("email", email).maybeSingle();
+      if (aliasError) throw aliasError;
+      if (alias) {
+        if (!grants.some(g => g.user_id === alias.user_id))
+          return fail("Esta conta precisa de autorização por QR Code.", 403);
+        return sessionFor(alias.user_id);
+      }
+      const { data: reserved, error: reservedError } = await admin.from("vs_reserved_emails")
+        .select("email_hash").eq("email_hash", await hash(email)).maybeSingle();
+      if (reservedError) throw reservedError;
+      if (reserved) return fail("Este e-mail já foi utilizado e não está disponível.", 409);
+      if (action === "email_login") return response({ status: "new_account" });
+      const username = String(body.username ?? "").trim().toLowerCase();
+      if (!/^[a-z0-9_]{3,24}$/.test(username)) return fail("Nome de utilizador: 3 a 24 letras, números ou _.");
+      const { data: existing, error: nameError } = await admin.from("vid_profiles")
+        .select("user_id").eq("username", username).maybeSingle();
+      if (nameError) throw nameError;
+      if (existing) return fail("Este nome de utilizador já existe.", 409);
+      const result = await admin.auth.admin.createUser({
+        email: "vs-" + crypto.randomUUID() + "@vistastream.invalid",
+        password: b64url(random(48)),
+        email_confirm: true,
+        user_metadata: { username },
+        app_metadata: { vs_login_alias: email, vs_device_hash: digest }
+      });
+      if (result.error || !result.data.user) {
+        // Unique constraints in the signup triggers also resolve concurrent registrations.
+        return fail("Não foi possível criar a conta. Verifica se o e-mail ou nome já foi utilizado.", 409);
+      }
+      return sessionFor(result.data.user.id);
+    }
+
     const user = await signedUser(req);
     if (!user) return fail("Inicia sessão no VistaStream", 401);
     if (typeof action !== "string" || !(await limited(req, action, user.id)))
       return fail("Demasiadas tentativas", 429);
 
+    if (action === "trust_device") {
+      if (!deviceSecret(body.device_secret)) return fail("Dispositivo inválido");
+      const { data: library, error: readError } = await admin.from("vs_user_data")
+        .select("user_id").eq("user_id", user.id).maybeSingle();
+      if (readError) throw readError;
+      if (!library) return fail("Conta indisponível", 403);
+      const { error } = await admin.from("vs_trusted_devices").upsert({
+        device_hash: await hash(body.device_secret), user_id: user.id
+      }, { onConflict: "device_hash,user_id", ignoreDuplicates: true });
+      if (error) throw error;
+      return response({ trusted: true });
+    }
+    if (action === "profile") {
+      const { data: alias, error } = await admin.from("vs_login_aliases")
+        .select("email").eq("user_id", user.id).maybeSingle();
+      if (error) throw error;
+      const { data: profile, error: profileError } = await admin.from("vid_profiles")
+        .select("username,display_name").eq("user_id", user.id).maybeSingle();
+      if (profileError) throw profileError;
+      return response({ email: alias?.email ?? user.email ?? "", username: profile?.username ?? "", display_name: profile?.display_name ?? "" });
+    }
+    if (action === "link_email") {
+      const email = String(body.email ?? "").trim().toLowerCase();
+      if (!validEmail(email)) return fail("E-mail inválido");
+      if (!deviceSecret(body.device_secret)) return fail("Dispositivo não autorizado", 403);
+      const { data: grant, error: grantError } = await admin.from("vs_trusted_devices")
+        .select("user_id").eq("device_hash", await hash(body.device_secret)).eq("user_id", user.id).maybeSingle();
+      if (grantError) throw grantError;
+      if (!grant) return fail("Dispositivo não autorizado", 403);
+      const { data, error } = await admin.rpc("vs_link_login_alias", { p_user: user.id, p_email: email });
+      if (error) throw error;
+      if (!data) return fail("Este e-mail já foi usado ou vinculado a uma conta.", 409);
+      return response({ linked: true });
+    }
     if (action === "email_available") {
       const email = String(body.email ?? "").trim().toLowerCase();
       if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("E-mail inválido");

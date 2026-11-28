@@ -152,6 +152,11 @@ class MainActivity : ComponentActivity() {
                 if (vistaSignedIn && id != null) {
                     accountProfiles.activateAccount(id, id == legacyAccountAtLaunch)
                     accountReady = true
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        try { VistaCloudAuth(this@MainActivity).trustDevice() }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { /* Retry from account settings when online. */ }
+                    }
                 }
             }
             LaunchedEffect(vistaLocalUserId, accountReady, profileSelectedOnLaunch) {

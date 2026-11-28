@@ -31,7 +31,7 @@ jobs:
           root=Path("vendor/openstream/app/src/main/java/com/ivor/openstream")
           api=(root/"data/auth/VistaCloudAuth.kt").read_text()
           ui=(root/"presentation/settings/VistaIdAccountActivity.kt").read_text()
-          assert all(x in api for x in ("pair_create", "pair_redeem", "pair_approve", "requestEmailCode", "confirmLinkedEmail", "/auth/v1/verify", "AndroidKeyStore"))
+          assert all(x in api for x in ("pair_create", "pair_redeem", "pair_approve", "signInEmail", "registerEmail", "trustDevice", "linkEmail", "/auth/v1/verify", "AndroidKeyStore"))
           assert all(x in ui for x in ("Entrar com QR Code", "Entrar com e-mail", "Vincular e-mail", "Ler QR Code", "schedulePoll", "TvDetect.isTv"))
           assert "sb_secret_" not in api and "service_role" not in api
           print("VistaCloud Auth contract checks passed")

@@ -148,6 +148,7 @@ class VistaIdAccountActivity : ComponentActivity() {
     private fun signedIn() {
         val id = cloud.localUserId() ?: return
         runAsync({
+            runCatching { cloud.trustDevice() }
             runBlocking {
                 profiles.activateAccount(id, false)
                 runCatching { VistaCloudSync(applicationContext, database, settingsStore, cloud).sync() }
@@ -159,24 +160,21 @@ class VistaIdAccountActivity : ComponentActivity() {
     private fun signIn(content: LinearLayout) {
         val emailCard = card(content)
         emailCard.addView(text("Entrar com e-mail", 20f, Color.WHITE, true))
-        emailCard.addView(text("Recebe um código de utilização única. Se ainda não tens conta, será criada após confirmação.", 13f, muted))
+        emailCard.addView(text("Entra só com o e-mail num dispositivo autorizado. Se for novo, escolhe um nome de utilizador.", 13f, muted))
         gap(emailCard, 14)
         val email = field(emailCard, "O teu e-mail", false).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
         }
         gap(emailCard, 10)
-        val code = field(emailCard, "Código recebido por e-mail", false).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        gap(emailCard, 10)
-        button(emailCard, "Enviar código", true) {
-            runAsync({ cloud.requestEmailCode(email.text.toString()) }) {
-                Toast.makeText(this, "Consulta a caixa de entrada e o spam.", Toast.LENGTH_LONG).show()
+        button(emailCard, "Continuar", true) {
+            val address = email.text.toString()
+            runAsync({ cloud.signInEmail(address) }) { isNew ->
+                if (isNew) chooseUsername(address) else signedIn()
             }
         }
-        gap(emailCard, 8)
-        button(emailCard, "Confirmar e entrar", true) {
-            runAsync({ cloud.signInEmail(email.text.toString(), code.text.toString()) }) { signedIn() }
+        if (!cloud.hasDeviceCredential()) {
+            gap(emailCard, 8)
+            emailCard.addView(text("Primeira utilização deste dispositivo? Autoriza-o com QR Code.", 13f, muted))
         }
         gap(content, 14)
         val qr = card(content)
@@ -198,51 +196,43 @@ class VistaIdAccountActivity : ComponentActivity() {
         }
     }
 
-    private fun linkEmail() {
+    private fun chooseUsername(email: String) {
         val fields = col().apply { setPadding(dp(20), dp(10), dp(20), 0) }
-        val newEmail = field(fields, "Novo e-mail (nunca utilizado)", false).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-        }
+        val name = field(fields, "Nome de utilizador único", false)
         gap(fields, 8)
-        fields.addView(text("Se o e-mail atual também receber uma confirmação, confirma esse código primeiro. Os teus dados ficam na mesma conta.", 13f, muted))
-        val dialog = AlertDialog.Builder(this).setTitle("Vincular e-mail")
+        fields.addView(text("3 a 24 letras, números ou _. Sem espaços.", 13f, muted))
+        val dialog = AlertDialog.Builder(this).setTitle("Criar conta VistaStream")
             .setView(fields).setNegativeButton("Cancelar", null)
-            .setPositiveButton("Enviar confirmação", null).create()
+            .setPositiveButton("Criar conta", null).create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val target = newEmail.text.toString()
-                runAsync({ val old = cloud.currentEmail(); cloud.requestLinkEmail(target); old }) { old ->
+                val username = name.text.toString()
+                runAsync({ cloud.registerEmail(email, username) }) {
                     dialog.dismiss()
-                    confirmEmailChange(old, target)
+                    signedIn()
                 }
             }
         }
         dialog.show()
     }
 
-    private fun confirmEmailChange(old: String, target: String) {
+    private fun linkEmail() {
         val fields = col().apply { setPadding(dp(20), dp(10), dp(20), 0) }
-        val oldCode = field(fields, "Código do e-mail atual (se enviado)", false).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        val newEmail = field(fields, "Novo e-mail (nunca utilizado)", false).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+        }
         gap(fields, 8)
-        val newCode = field(fields, "Código do novo e-mail", false).apply { inputType = InputType.TYPE_CLASS_NUMBER }
-        val dialog = AlertDialog.Builder(this).setTitle("Confirmar vinculação")
-            .setView(fields).setNegativeButton("Cancelar", null).setPositiveButton("Confirmar", null).create()
+        fields.addView(text("O e-mail será o identificador de entrada da conta VistaStream. Não altera o e-mail do VistaID nem os dados da biblioteca.", 13f, muted))
+        val dialog = AlertDialog.Builder(this).setTitle("Vincular e-mail")
+            .setView(fields).setNegativeButton("Cancelar", null)
+            .setPositiveButton("Vincular", null).create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val first = oldCode.text.toString()
-                val second = newCode.text.toString()
-                runAsync({
-                    if (first.isNotBlank()) cloud.confirmLinkedEmail(old, first)
-                    cloud.confirmLinkedEmail(target, second)
-                }) { complete ->
-                    if (complete) {
-                        dialog.dismiss()
-                        draw()
-                        Toast.makeText(this, "E-mail vinculado à mesma conta.", Toast.LENGTH_LONG).show()
-                    } else {
-                        oldCode.text.clear()
-                        Toast.makeText(this, "Ainda falta confirmar um dos e-mails.", Toast.LENGTH_LONG).show()
-                    }
+                val target = newEmail.text.toString()
+                runAsync({ cloud.linkEmail(target) }) {
+                    dialog.dismiss()
+                    draw()
+                    Toast.makeText(this, "E-mail vinculado à mesma conta.", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -258,12 +248,13 @@ class VistaIdAccountActivity : ComponentActivity() {
         val info = text("A validar perfil...", 13f, muted)
         card.addView(info)
         runAsync({
+            cloud.trustDevice()
             val identity = cloud.profile()
             val data = cloud.cloudData()
             Pair(identity, data)
         }) { (identity, data) ->
             lastUsername = identity.username
-            info.text = identity.email + " · " +
+            info.text = "@" + identity.username + " · " + identity.email + " · " +
                 data.optJSONArray("favorites").let { it?.length() ?: 0 } + " favoritos · " +
                 data.optJSONObject("progress").let { it?.length() ?: 0 } + " títulos na nuvem"
         }
@@ -309,9 +300,20 @@ class VistaIdAccountActivity : ComponentActivity() {
         button(card, "Terminar sessão neste dispositivo", false) {
             runAsync({
                 runBlocking { runCatching { VistaCloudSync(applicationContext, database, settingsStore, cloud).sync() } }
+                // Keep the encrypted device authorization for email-only re-entry.
+                cloud.trustDevice()
                 cloud.logout()
                 true
             }) { lastUsername = null; finish() }
+        }
+        gap(card, 10)
+        button(card, "Esquecer este dispositivo", false) {
+            AlertDialog.Builder(this).setTitle("Remover autorização?")
+                .setMessage("Para entrar novamente será necessário autorizar este dispositivo através do QR Code.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Esquecer") { _, _ ->
+                    runAsync({ cloud.forgetDevice() }) { lastUsername = null; finish() }
+                }.show()
         }
     }
 

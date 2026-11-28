@@ -85,7 +85,7 @@ class VistaCloudAuth(context: Context) {
                 GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
             JSONObject(String(cipher.doFinal(Base64.decode(payload, Base64.NO_WRAP)), Charsets.UTF_8))
         } catch (_: Exception) {
-            prefs.edit().clear().commit()
+            prefs.edit().remove("iv").remove("payload").commit()
             null
         }
     }
@@ -99,7 +99,7 @@ class VistaCloudAuth(context: Context) {
         // Revoke the current device session when network is available.
         try { request("POST", "/auth/v1/logout?scope=local", JSONObject(), bearer = token()) }
         catch (_: Exception) { /* Local logout must still succeed offline. */ }
-        synchronized(lock) { prefs.edit().clear().commit() }
+        synchronized(lock) { prefs.edit().remove("iv").remove("payload").commit() }
     }
 
     private fun request(method: String, path: String, body: JSONObject? = null, bearer: String? = null): String {
@@ -145,43 +145,67 @@ class VistaCloudAuth(context: Context) {
         return email
     }
 
-    /** Supabase sends a one-time code; a verified code is the only email login. */
-    fun requestEmailCode(value: String) {
-        val email = cleanEmail(value)
-        val handle = "vs_" + java.util.UUID.randomUUID().toString().replace("-", "").take(20)
-        request("POST", "/auth/v1/otp", JSONObject()
-            .put("email", email).put("create_user", true)
-            .put("data", JSONObject().put("username", handle)))
-    }
-
-    fun signInEmail(value: String, code: String) {
-        require(code.trim().matches(Regex("[0-9]{6,8}"))) { "Indica o código recebido por e-mail." }
-        store(post("/auth/v1/verify", JSONObject()
-            .put("email", cleanEmail(value)).put("token", code.trim()).put("type", "email")))
-    }
-
-    fun currentEmail(): String = JSONObject(request("GET", "/auth/v1/user", bearer = token()))
-        .optString("email")
-
-    /** A new email belongs to this same UUID; GoTrue sends the confirmation(s). */
-    fun requestLinkEmail(value: String) {
-        val email = cleanEmail(value)
-        action("email_available", JSONObject().put("email", email), token())
-        request("PUT", "/auth/v1/user", JSONObject().put("email", email), token())
-    }
-
-    /** Secure email change may require two codes. Never replace session with another user's session. */
-    fun confirmLinkedEmail(value: String, code: String): Boolean {
-        val email = cleanEmail(value)
-        val owner = userId()
-        require(code.trim().matches(Regex("[0-9]{6,8}"))) { "Código inválido." }
-        val result = post("/auth/v1/verify", JSONObject().put("email", email)
-            .put("token", code.trim()).put("type", "email_change"), token())
-        if (result.has("access_token")) {
-            require(result.optJSONObject("user")?.optString("id") == owner) { "Conta diferente." }
-            store(result)
+    /** Device credential is random, encrypted with Android Keystore, never the email. */
+    private fun deviceSecret(create: Boolean): String? = synchronized(lock) {
+        val iv = prefs.getString("device_iv", null)
+        val data = prefs.getString("device_payload", null)
+        if (iv != null && data != null) {
+            try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
+                return@synchronized String(cipher.doFinal(Base64.decode(data, Base64.NO_WRAP)), Charsets.UTF_8)
+            } catch (_: Exception) {
+                prefs.edit().remove("device_iv").remove("device_payload").commit()
+            }
         }
-        return currentEmail().equals(email, ignoreCase = true)
+        if (!create) return@synchronized null
+        val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val value = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        check(prefs.edit().putString("device_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .putString("device_payload", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
+        value
+    }
+
+    fun trustDevice() {
+        val secret = deviceSecret(true) ?: error("Dispositivo indisponível")
+        action("trust_device", JSONObject().put("device_secret", secret), token())
+    }
+
+    fun hasDeviceCredential(): Boolean = deviceSecret(false) != null
+
+    /** True means the email is unused and a username is required. */
+    fun signInEmail(value: String): Boolean {
+        val secret = deviceSecret(false) ?: error("Autoriza primeiro este dispositivo através do QR Code.")
+        val result = action("email_login", JSONObject().put("email", cleanEmail(value)).put("device_secret", secret))
+        if (result.optString("status") == "new_account") return true
+        require(result.optString("status") == "signed_in") { "Não foi possível entrar." }
+        verifyTokenHash(result.getString("token_hash"), result.getString("type"))
+        return false
+    }
+
+    fun registerEmail(value: String, username: String) {
+        val name = username.trim().lowercase(Locale.ROOT)
+        require(name.matches(Regex("[a-z0-9_]{3,24}"))) { "Nome de utilizador: 3 a 24 letras, números ou _." }
+        val secret = deviceSecret(false) ?: error("Autoriza primeiro este dispositivo através do QR Code.")
+        val result = action("email_register", JSONObject().put("email", cleanEmail(value))
+            .put("username", name).put("device_secret", secret))
+        require(result.optString("status") == "signed_in") { "Não foi possível criar a conta." }
+        verifyTokenHash(result.getString("token_hash"), result.getString("type"))
+    }
+
+    fun linkEmail(value: String) {
+        trustDevice()
+        action("link_email", JSONObject().put("email", cleanEmail(value))
+            .put("device_secret", deviceSecret(false)), token())
+    }
+
+    fun forgetDevice() {
+        deviceSecret(false)?.let { action("forget_device", JSONObject().put("device_secret", it)) }
+        synchronized(lock) { prefs.edit().remove("device_iv").remove("device_payload").commit() }
+        logout()
     }
 
     fun pairingDetails(raw: String): PairDetails {
@@ -220,9 +244,8 @@ class VistaCloudAuth(context: Context) {
     }
 
     fun profile(): Identity {
-        val user = JSONObject(request("GET", "/auth/v1/user", bearer = token()))
-        val email = user.optString("email")
-        return Identity(email, email.substringBefore("@"), email)
+        val result = action("profile", bearer = token())
+        return Identity(result.optString("username"), result.optString("display_name"), result.optString("email"))
     }
 
     fun createPairing(): Pairing {
@@ -246,7 +269,7 @@ class VistaCloudAuth(context: Context) {
         if (result.optString("status") == "pending") return PollResult(true)
         require(result.optString("status") == "approved") { "Ligação não aprovada" }
         verifyTokenHash(result.getString("token_hash"), result.optString("type", "magiclink"))
-        return PollResult(false, profile().username)
+        return PollResult(false)
     }
 
     fun cloudData(): JSONObject {
