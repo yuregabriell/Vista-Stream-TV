@@ -37,9 +37,9 @@ class VistaCloudSync(
     data class Result(val favorites: Int, val progress: Int)
 
     suspend fun sync(): Result = syncLock.withLock { withContext(Dispatchers.IO) {
-        val profileId = settings.activeProfileId.value
         val userId = auth.userId()
-        require(owners.getString("owner:$profileId", null) == userId) {
+        val profileId = owners.getLong("primary:$userId", -1L)
+        require(profileId > 0 && owners.getString("owner:$profileId", null) == userId) {
             "Seleciona um perfil desta conta antes de sincronizar."
         }
         val prefix = userId + ":" + profileId + ":"

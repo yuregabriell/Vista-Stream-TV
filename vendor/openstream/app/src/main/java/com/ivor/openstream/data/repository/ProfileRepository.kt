@@ -37,6 +37,7 @@ class ProfileRepository @Inject constructor(
     private val owners = context.getSharedPreferences("vista_account_profile_owners_v1", Context.MODE_PRIVATE)
     private val account = MutableStateFlow<String?>(null)
     private val accountLock = Mutex()
+    private val ownerChanges = MutableStateFlow(0L)
 
     fun ownsProfile(userId: String, profileId: Long): Boolean =
         owners.getString("owner:$profileId", null) == userId
@@ -55,13 +56,19 @@ class ProfileRepository @Inject constructor(
             owners.edit().putString("owner:$id", userId).putBoolean("initialized", true).commit()
             owned = dao.all().filter { ownsProfile(userId, it.id) }
         }
+        // One account-wide legacy cloud dataset maps to one designated local profile.
+        if (owned.none { it.id == owners.getLong("primary:$userId", -1L) }) {
+            val primary = owned.firstOrNull { it.id == settings.activeProfileId.value } ?: owned.first()
+            owners.edit().putLong("primary:$userId", primary.id).commit()
+        }
         account.value = userId
+        ownerChanges.value++
         if (owned.none { it.id == settings.activeProfileId.value }) {
             owned.firstOrNull()?.let { settings.setActiveProfile(it.id) }
         }
     }
 
-    val profiles: StateFlow<List<Profile>?> = combine(dao.observeAll(), account) { rows, id ->
+    val profiles: StateFlow<List<Profile>?> = combine(dao.observeAll(), account, ownerChanges) { rows, id, _ ->
         if (id == null) emptyList() else rows.filter { ownsProfile(id, it.id) }.map { it.toDomain() }
     }
         .stateIn(scope, SharingStarted.Eagerly, null)
@@ -94,6 +101,7 @@ class ProfileRepository @Inject constructor(
         val userId = account.value ?: error("Inicia sessão primeiro.")
         val id = dao.insert(ProfileEntity(name = name.trim(), avatar = avatar, isKids = isKids))
         owners.edit().putString("owner:$id", userId).commit()
+        ownerChanges.value++
         id
     }
 
@@ -144,6 +152,8 @@ class ProfileRepository @Inject constructor(
     suspend fun delete(id: Long): Boolean {
         val userId = account.value ?: return false
         val all = dao.all().filter { ownsProfile(userId, it.id) }
+        // Do not delete the profile that owns the account cloud library.
+        if (id == owners.getLong("primary:$userId", -1L)) return false
         if (all.size <= 1 || all.none { it.id == id }) return false
         dao.deleteWithData(id)
         if (settings.activeProfileId.value == id) all.first { it.id != id }.let { settings.setActiveProfile(it.id) }

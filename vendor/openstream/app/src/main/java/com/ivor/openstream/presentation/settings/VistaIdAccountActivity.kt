@@ -281,7 +281,7 @@ class VistaIdAccountActivity : ComponentActivity() {
         button(card, "Sincronizar favoritos e progresso agora", true) {
             AlertDialog.Builder(this)
                 .setTitle("Sincronizar este perfil?")
-                .setMessage("Combinar favoritos e episódios do perfil local selecionado com os do Vista Cloud. Mantém os dados no aparelho e transfere apenas metadados pequenos. Se houver conflito de progresso, prevalece o mais recente.")
+                .setMessage("Combinar favoritos e episódios do perfil principal da conta com os da nuvem. Mantém os dados no aparelho e transfere apenas metadados pequenos. Se houver conflito de progresso, prevalece o mais recente.")
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Sincronizar", { _, _ ->
                     runAsync({
