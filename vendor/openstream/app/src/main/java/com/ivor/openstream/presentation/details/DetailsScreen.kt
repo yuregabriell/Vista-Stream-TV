@@ -355,7 +355,7 @@ fun DetailsScreen(
                             )
                             SeasonPicker(
                                 details = details,
-                                selected = state.selectedSeasonDetails?.seasonNumber,
+                                selected = state.requestedSeason ?: state.selectedSeasonDetails?.seasonNumber,
                                 onSelect = viewModel::loadSeason,
                                 latest = latestEpisode,
                                 onLatest = viewModel::jumpToLatest
@@ -369,6 +369,14 @@ fun DetailsScreen(
                             }
                         } else {
                             val episodes = state.selectedSeasonDetails?.episodes.orEmpty()
+                            if (episodes.isEmpty()) {
+                                item(key = "episodes-unavailable") {
+                                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                                        Text("Não foi possível carregar os episódios.")
+                                        TextButton(onClick = viewModel::retrySeason) { Text("Tentar novamente") }
+                                    }
+                                }
+                            }
                             val released = episodes.filter { it.isReleased() }
                             if (released.isNotEmpty()) {
                                 item(key = "season-watched") {

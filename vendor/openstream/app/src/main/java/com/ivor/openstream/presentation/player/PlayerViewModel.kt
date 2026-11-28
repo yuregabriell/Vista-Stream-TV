@@ -657,7 +657,7 @@ class PlayerViewModel @Inject constructor(
                 }
                 _isLoadingEpisodes.value = true
                 var nextTarget: NextEpisodeTarget? = null
-                runCatching { tmdbApi.getSeasonDetails(tmdbId, seasonNumber) }
+                animeRepository.getSeasonDetails(tmdbId, seasonNumber)
                     .onSuccess { seasonDetails ->
                         _seasonEpisodes.value = seasonDetails.episodes
                         _currentEpisode.value = seasonDetails.episodes
@@ -757,7 +757,7 @@ class PlayerViewModel @Inject constructor(
             _nextEpisodes.value.take(UP_NEXT_PRELOAD_EPISODES).map { TmdbImages.url("w300", it.stillPath) }
         )
         if (target.season == seasonNumber) return
-        val first = runCatching { tmdbApi.getSeasonDetails(tmdbId, target.season) }
+        val first = animeRepository.getSeasonDetails(tmdbId, target.season)
             .getOrNull()?.episodes?.firstOrNull { it.episodeNumber == target.episode } ?: return
         // A newer episode load owns the card by now; this fill-in is for the one that asked.
         if (_nextEpisode.value !== target) return

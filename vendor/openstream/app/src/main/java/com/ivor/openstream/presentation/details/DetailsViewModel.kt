@@ -161,11 +161,14 @@ class DetailsViewModel @Inject constructor(
         _episodeJump.value = null
     }
 
+    private var seasonJob: Job? = null
+
     init {
         loadDetails()
     }
 
     fun loadDetails() {
+        seasonJob?.cancel()
         viewModelScope.launch {
             _uiState.value = DetailsUiState.Loading
             repository.getMediaDetails(animeId, mediaType)
@@ -226,11 +229,22 @@ class DetailsViewModel @Inject constructor(
         toggleWatchLaterFor(details)
     }
 
+    fun retrySeason() {
+        val state = _uiState.value as? DetailsUiState.Success ?: return
+        val season = state.requestedSeason ?: state.details.seasons.orEmpty().firstOrNull()?.seasonNumber
+        season?.let(::loadSeason)
+    }
+
     fun loadSeason(seasonNumber: Int) {
         val currentState = _uiState.value
         if (currentState is DetailsUiState.Success) {
-            viewModelScope.launch {
-                _uiState.value = currentState.copy(isLoadingEpisodes = true)
+            seasonJob?.cancel()
+            seasonJob = viewModelScope.launch {
+                _uiState.value = currentState.copy(
+                    isLoadingEpisodes = true,
+                    requestedSeason = seasonNumber,
+                    selectedSeasonDetails = currentState.selectedSeasonDetails?.takeIf { it.seasonNumber == seasonNumber }
+                )
                 repository.getSeasonDetails(animeId, seasonNumber)
                     .onSuccess { seasonDetails ->
                         artworkPrefetcher.prefetch(seasonDetails.episodes.map { TmdbImages.url("w300", it.stillPath) })
@@ -610,7 +624,8 @@ sealed interface DetailsUiState {
     data class Success(
         val details: AnimeDetailsDto,
         val selectedSeasonDetails: SeasonDetailsDto? = null,
-        val isLoadingEpisodes: Boolean = false
+        val isLoadingEpisodes: Boolean = false,
+        val requestedSeason: Int? = null
     ) : DetailsUiState
     data class Error(val message: String) : DetailsUiState
 }

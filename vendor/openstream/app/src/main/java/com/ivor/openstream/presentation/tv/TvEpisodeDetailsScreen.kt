@@ -56,6 +56,7 @@ fun TvEpisodeDetailsScreen(
     val details by playerViewModel.mediaDetails.collectAsState()
     val currentEpisode by playerViewModel.currentEpisode.collectAsState()
     val episodes by playerViewModel.seasonEpisodes.collectAsState()
+    val loadingEpisodes by playerViewModel.isLoadingEpisodes.collectAsState()
     val serversState by playerViewModel.serversState.collectAsState()
     val selectedServer by playerViewModel.activeServer.collectAsState()
     val subtitles by playerViewModel.remoteSubtitles.collectAsState()
@@ -364,6 +365,20 @@ fun TvEpisodeDetailsScreen(
                         Text("Carrega OK num episódio para começar a assistir",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (episodes.isEmpty()) {
+                    item(key = "episode-retry") {
+                        Column(Modifier.padding(start = TvLayout.PageStart)) {
+                            Text(if (loadingEpisodes) "A carregar episódios..." else "Não foi possível carregar os episódios.")
+                            if (!loadingEpisodes) {
+                                Button(onClick = {
+                                    playerViewModel.loadSeasonDetails(mediaType, animeId, season, episode, resolveStreams = false)
+                                }) {
+                                    androidx.tv.material3.Text("Tentar novamente")
+                                }
+                            }
+                        }
                     }
                 }
                 item(key = "episode-rail") {

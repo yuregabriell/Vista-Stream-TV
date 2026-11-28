@@ -241,8 +241,30 @@ class AnimeRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun getSeasonDetails(animeId: Int, seasonNumber: Int, fresh: Boolean): Result<SeasonDetailsDto> = runCatching {
-        (if (fresh) freshApi else api).getSeasonDetails(id = animeId, seasonNumber = seasonNumber)
+    override suspend fun getSeasonDetails(animeId: Int, seasonNumber: Int, fresh: Boolean): Result<SeasonDetailsDto> {
+        suspend fun request(client: TmdbApi): Result<SeasonDetailsDto> = try {
+            val response = client.getSeasonDetails(id = animeId, seasonNumber = seasonNumber)
+            val episodes = response.episodes
+                .filter { it.episodeNumber > 0 && it.seasonNumber == seasonNumber }
+                .distinctBy { it.episodeNumber }
+                .sortedBy { it.episodeNumber }
+                .map { if (it.showId == 0) it.copy(showId = animeId) else it }
+            Result.success(response.copy(episodes = episodes))
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+
+        val first = request(if (fresh) freshApi else api)
+        if (first.getOrNull()?.episodes?.isNotEmpty() == true || fresh) return first
+        // Retry bypassing the normal HTTP cache before using the title summary.
+        val retry = request(freshApi)
+        if (retry.getOrNull()?.episodes?.isNotEmpty() == true) return retry
+        val summary = getMediaDetails(animeId, "tv").getOrNull()
+        val fallback = summary?.let { SeasonEpisodeFallback.fromSummary(it, seasonNumber) }
+        if (fallback != null) return Result.success(fallback)
+        return retry.takeIf { it.isSuccess } ?: first.takeIf { it.isSuccess } ?: retry
     }
 
     override suspend fun addToWatchHistory(anime: AnimeDto) {
