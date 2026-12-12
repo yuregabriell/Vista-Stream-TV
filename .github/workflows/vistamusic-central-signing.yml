@@ -66,8 +66,11 @@ jobs:
           "$TOOLS/apksigner" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out VistaMusic-v0.18.1-debug.apk app-debug.apk
           "$TOOLS/apksigner" verify --verbose --print-certs VistaMusic-v0.18.1-debug.apk | tee cert.txt
           grep -Fx 'Signer #1 certificate SHA-256 digest: a03c34fc4a521ae79a8ad486848fae6242baba4572b2b8a23944e7954ba2d9d3' cert.txt
-          "$TOOLS/aapt" dump badging VistaMusic-v0.18.1-debug.apk > badging.txt
-          grep -F "package: name='com.vistamusic.app' versionCode='19' versionName='0.18.1'" badging.txt
+          ANALYZER=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/apkanalyzer' -type f | sort -V | tail -1)
+          test -x "$ANALYZER"
+          test "$("$ANALYZER" manifest application-id VistaMusic-v0.18.1-debug.apk)" = com.vistamusic.app
+          test "$("$ANALYZER" manifest version-code VistaMusic-v0.18.1-debug.apk)" = 19
+          test "$("$ANALYZER" manifest version-name VistaMusic-v0.18.1-debug.apk)" = 0.18.1
       - name: Publish signed transfer APK (not a VistaStream release)
         env:
           GH_TOKEN: ${{ github.token }}
