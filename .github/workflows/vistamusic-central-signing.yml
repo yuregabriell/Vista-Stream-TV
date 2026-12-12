@@ -1,0 +1,70 @@
+name: Central signing - VistaMusic v0.18.1
+on:
+  push:
+    branches: [feature/vistamusic-central-signing-0181]
+    paths: [.github/workflows/vistamusic-central-signing.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yuregabriell/VistaMusic
+          ref: a2d29c57859b6633a8ca20f3870a4e918a52b8c9
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build pinned VistaMusic source
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          gradle :app:assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-for-central-signing
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-for-central-signing
+      - name: Install Android tools
+        run: sdkmanager 'build-tools;35.0.0'
+      - name: Sign and validate APK with existing protected key
+        env:
+          KS_B64: ${{ secrets.VISTA_SIGNING_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.VISTA_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.VISTA_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.VISTA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KS_B64 KS_PASS KS_ALIAS KEY_PASS; do test -n "${!name}"; done
+          umask 077
+          KS="$RUNNER_TEMP/vistamusic-signing.jks"
+          trap 'rm -f "$KS"' EXIT
+          printf '%s' "$KS_B64" | base64 --decode > "$KS"
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$TOOLS/apksigner" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out VistaMusic-v0.18.1-debug.apk app-debug.apk
+          "$TOOLS/apksigner" verify --verbose --print-certs VistaMusic-v0.18.1-debug.apk | tee cert.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: a03c34fc4a521ae79a8ad486848fae6242baba4572b2b8a23944e7954ba2d9d3' cert.txt
+          "$TOOLS/aapt" dump badging VistaMusic-v0.18.1-debug.apk > badging.txt
+          grep -F "package: name='com.vistamusic.app' versionCode='19' versionName='0.18.1'" badging.txt
+      - name: Publish signed transfer APK (not a VistaStream release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create vistamusic-signing-v0.18.1-a2d29c5 VistaMusic-v0.18.1-debug.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title 'VistaMusic v0.18.1 — signed transfer' --notes 'VistaMusic APK only. Signed from pinned VistaMusic source a2d29c57859b6633a8ca20f3870a4e918a52b8c9. Not a VistaStream update.'
