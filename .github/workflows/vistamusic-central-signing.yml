@@ -25,7 +25,9 @@ jobs:
           gradle-version: '8.9'
       - name: Build pinned VistaMusic source
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          echo y | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" 'platforms;android-35' 'build-tools;35.0.0'
           gradle :app:assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
@@ -43,7 +45,10 @@ jobs:
         with:
           name: unsigned-for-central-signing
       - name: Install Android tools
-        run: sdkmanager 'build-tools;35.0.0'
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          echo y | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" 'build-tools;35.0.0'
       - name: Sign and validate APK with existing protected key
         env:
           KS_B64: ${{ secrets.VISTA_SIGNING_KEYSTORE_BASE64 }}
