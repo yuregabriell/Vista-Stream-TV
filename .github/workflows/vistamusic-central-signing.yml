@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: yuregabriell/VistaMusic
-          ref: 5c32c8c4c1b0dd44903ea1938eb04b78174a5eb4
+          ref: d8cbe3984f586d6dfaeba4dd41af5d92884a03fa
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -28,7 +28,7 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
           echo y | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" 'platforms;android-35' 'build-tools;35.0.0'
-          gradle :app:assembleDebug --no-daemon --stacktrace
+          gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-for-central-signing
@@ -75,4 +75,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create vistamusic-signing-v0.18.2-5c32c8c VistaMusic-v0.18.2-debug.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title 'VistaMusic v0.18.2 — signed transfer' --notes 'VistaMusic APK only. Signed from pinned VistaMusic source 5c32c8c4c1b0dd44903ea1938eb04b78174a5eb4. Not a VistaStream update.'
+          gh release create vistamusic-signing-v0.18.2-d8cbe39 VistaMusic-v0.18.2-debug.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title 'VistaMusic v0.18.2 — signed transfer' --notes 'VistaMusic APK only. Signed from pinned VistaMusic source d8cbe3984f586d6dfaeba4dd41af5d92884a03fa. Not a VistaStream update.'
